@@ -21,11 +21,26 @@
 
   let state = { raw: "", name: "", res: null, filter: "all" };
 
+  // Rechnungsart (BT-3), Codeliste UNTDID 1001. Die ersten acht sind die in XRechnung
+  // zulässigen Codes (BR-DE-17), die übrigen kommen in EN-16931-/ZUGFeRD-Rechnungen vor.
   const TYPE_LABELS = {
-    "380": "Rechnung", "381": "Gutschrift", "384": "Korrekturrechnung", "389": "Selbstabrechnung",
-    "386": "Vorauszahlungsrechnung", "393": "Teilrechnung", "395": "Konsolidierte Rechnung",
-    "575": "Rechnung (Teilzahlung)", "876": "Rechnung (Gutschrift-Verweis)", "877": "Gutschrift (Rechnungs-Verweis)",
+    "326": "Teilrechnung", "380": "Rechnung", "381": "Gutschrift", "384": "Rechnungskorrektur",
+    "389": "Selbst ausgestellte Rechnung (Gutschriftverfahren)",
+    "875": "Abschlagsrechnung (Bauleistung)", "876": "Teilschlussrechnung (Bauleistung)",
+    "877": "Schlussrechnung (Bauleistung)",
+    "81": "Gutschrift für Waren oder Dienstleistungen", "82": "Rechnung für Messdienstleistungen",
+    "83": "Gutschrift für Finanzanpassungen", "84": "Belastungsanzeige für Finanzanpassungen",
+    "261": "Selbst ausgestellte Gutschrift", "262": "Konsolidierte Gutschrift (Waren und Dienstleistungen)",
+    "296": "Gutschrift für Preisabweichung", "308": "Delkredere-Gutschrift", "325": "Proformarechnung",
+    "383": "Belastungsanzeige", "385": "Konsolidierte Rechnung", "386": "Vorauszahlungsrechnung",
+    "387": "Mietrechnung", "388": "Steuerrechnung", "390": "Delkredere-Rechnung",
+    "393": "Factoring-Rechnung", "394": "Leasingrechnung", "395": "Konsignationsrechnung",
+    "396": "Factoring-Gutschrift", "527": "Selbst ausgestellte Belastungsanzeige",
+    "532": "Gutschrift des Spediteurs", "575": "Versicherungsrechnung", "623": "Speditionsrechnung",
+    "780": "Frachtrechnung", "935": "Zollrechnung",
   };
+  // Object.hasOwn: sonst liefert z.B. Code "constructor" eine Funktion aus Object.prototype
+  const typeLabel = (code) => (code != null && Object.hasOwn(TYPE_LABELS, code) ? TYPE_LABELS[code] : null);
   const PAY_LABELS = {
     "1": "Nicht definiert", "10": "Barzahlung", "20": "Scheck", "30": "Überweisung", "31": "Überweisung (vorgeschlagen)",
     "42": "Überweisung auf Bankkonto", "48": "Kartenzahlung", "49": "Lastschrift (SEPA)", "54": "Kreditkarte",
@@ -158,12 +173,21 @@
     renderDocLevel(m);
     renderLines(m);
     renderValidation(v);
-    el.officialFrame.srcdoc = res.officialHtml || "<p>Keine Darstellung erzeugt.</p>";
+    el.officialFrame.srcdoc = withTypeLabel(res.officialHtml) || "<p>Keine Darstellung erzeugt.</p>";
     el.reportFrame.srcdoc = v.reportHtml || "<p>Kein Prüfbericht vorhanden.</p>";
     const isPdf = (res.container || "").startsWith("PDF");
     el.xmlMeta.textContent = `${res.fileName} · ${(res.sizeBytes / 1024).toFixed(1)} KB · ${res.format}`
       + (isPdf ? ` · XML aus PDF extrahiert (${res.embeddedName || "Anhang"})` : "");
     el.xmlView.innerHTML = highlightXml(res.sourceXml || "");
+  }
+
+  // Die KoSIT-Darstellung zeigt bei "Rechnungsart" (BT-3) nur den Code; Bezeichnung ergänzen.
+  function withTypeLabel(html) {
+    if (!html) return html;
+    return html.replace(/(<div data-title="BT-3"[^>]*>)\s*([0-9]+)\s*(<\/div>)/g, (m, open, code, close) => {
+      const label = typeLabel(code);
+      return label ? `${open}${code} – ${esc(label)}${close}` : m;
+    });
   }
 
   function renderStatus(m, v, res) {
@@ -223,7 +247,7 @@
   function renderFlow(m) {
     const h = m.header || {}, cur = h.currency;
     const amount = money(m.totals?.due ?? m.totals?.grandTotal, cur);
-    const tlabel = TYPE_LABELS[h.typeCode] || "Dokument";
+    const tlabel = typeLabel(h.typeCode) || "Dokument";
     let html = flowParty("Verkäufer", m.seller, false);
     html += `<div class="flow-arrow"><div class="fa-chip">${esc(tlabel)} ${esc(h.number || "")}
       <small>${esc(fmtDate(h.issueDate) || "")} · ${amount}</small></div></div>`;
@@ -272,7 +296,7 @@
   function renderDoc(m, res) {
     const h = m.header || {};
     const rows = [
-      ["Dokumenttyp", `${dash(TYPE_LABELS[h.typeCode] || h.typeCode)} (Code ${dash(h.typeCode)})`],
+      ["Dokumenttyp", `${dash(typeLabel(h.typeCode) || "Unbekannte Rechnungsart")} (Code ${dash(h.typeCode)})`],
       ["Rechnungsnummer", dash(h.number)],
       ["Rechnungsdatum", fmtDate(h.issueDate)],
       ["Währung", dash(h.currency)],
@@ -332,7 +356,7 @@
     if (!p) { el.paymentCard.hidden = true; return; }
     el.paymentCard.hidden = false;
     const code = p.meansCode;
-    const label = PAY_LABELS[code] ? `${PAY_LABELS[code]} (${code})` : dash(code);
+    const label = code != null && Object.hasOwn(PAY_LABELS, code) ? `${PAY_LABELS[code]} (${esc(code)})` : dash(code);
     el.paymentKv.innerHTML = [
       kvRow("Zahlungsart", label),
       kvRow("Fällig am", fmtDate(p.dueDate)),
