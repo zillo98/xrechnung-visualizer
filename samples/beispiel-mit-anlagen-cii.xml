@@ -1,0 +1,201 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"
+                          xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100"
+                          xmlns:udt="urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100">
+    <rsm:ExchangedDocumentContext>
+        <ram:BusinessProcessSpecifiedDocumentContextParameter>
+            <ram:ID>urn:fdc:peppol.eu:2017:poacc:billing:01:1.0</ram:ID>
+        </ram:BusinessProcessSpecifiedDocumentContextParameter>
+        <ram:GuidelineSpecifiedDocumentContextParameter>
+            <ram:ID>urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0</ram:ID>
+        </ram:GuidelineSpecifiedDocumentContextParameter>
+    </rsm:ExchangedDocumentContext>
+    <rsm:ExchangedDocument>
+        <ram:ID>RE-2026-0815</ram:ID>
+        <ram:TypeCode>380</ram:TypeCode>
+        <ram:IssueDateTime>
+            <udt:DateTimeString format="102">20261205</udt:DateTimeString>
+        </ram:IssueDateTime>
+        <ram:IncludedNote>
+            <ram:Content>Vielen Dank für Ihren Auftrag. Es gelten unsere Allgemeinen Geschäftsbedingungen.</ram:Content>
+        </ram:IncludedNote>
+    </rsm:ExchangedDocument>
+    <rsm:SupplyChainTradeTransaction>
+        <ram:IncludedSupplyChainTradeLineItem>
+            <ram:AssociatedDocumentLineDocument>
+                <ram:LineID>1</ram:LineID>
+            </ram:AssociatedDocumentLineDocument>
+            <ram:SpecifiedTradeProduct>
+                <ram:SellerAssignedID>DW-WEB-01</ram:SellerAssignedID>
+                <ram:Name>Webdesign Pauschale</ram:Name>
+                <ram:Description>Konzeption und Umsetzung des Webauftritts, Pauschale</ram:Description>
+            </ram:SpecifiedTradeProduct>
+            <ram:SpecifiedLineTradeAgreement>
+                <ram:NetPriceProductTradePrice>
+                    <ram:ChargeAmount>1500.00</ram:ChargeAmount>
+                </ram:NetPriceProductTradePrice>
+            </ram:SpecifiedLineTradeAgreement>
+            <ram:SpecifiedLineTradeDelivery>
+                <ram:BilledQuantity unitCode="H87">1</ram:BilledQuantity>
+            </ram:SpecifiedLineTradeDelivery>
+            <ram:SpecifiedLineTradeSettlement>
+                <ram:ApplicableTradeTax>
+                    <ram:TypeCode>VAT</ram:TypeCode>
+                    <ram:CategoryCode>S</ram:CategoryCode>
+                    <ram:RateApplicablePercent>19</ram:RateApplicablePercent>
+                </ram:ApplicableTradeTax>
+                <ram:SpecifiedTradeSettlementLineMonetarySummation>
+                    <ram:LineTotalAmount>1500.00</ram:LineTotalAmount>
+                </ram:SpecifiedTradeSettlementLineMonetarySummation>
+            </ram:SpecifiedLineTradeSettlement>
+        </ram:IncludedSupplyChainTradeLineItem>
+        <ram:IncludedSupplyChainTradeLineItem>
+            <ram:AssociatedDocumentLineDocument>
+                <ram:LineID>2</ram:LineID>
+            </ram:AssociatedDocumentLineDocument>
+            <ram:SpecifiedTradeProduct>
+                <ram:SellerAssignedID>DW-HOST-12</ram:SellerAssignedID>
+                <ram:Name>Hosting Paket Business</ram:Name>
+                <ram:Description>Managed Hosting inkl. Backup und Monitoring, 12 Monate</ram:Description>
+            </ram:SpecifiedTradeProduct>
+            <ram:SpecifiedLineTradeAgreement>
+                <ram:NetPriceProductTradePrice>
+                    <ram:ChargeAmount>25.00</ram:ChargeAmount>
+                </ram:NetPriceProductTradePrice>
+            </ram:SpecifiedLineTradeAgreement>
+            <ram:SpecifiedLineTradeDelivery>
+                <ram:BilledQuantity unitCode="MON">12</ram:BilledQuantity>
+            </ram:SpecifiedLineTradeDelivery>
+            <ram:SpecifiedLineTradeSettlement>
+                <ram:ApplicableTradeTax>
+                    <ram:TypeCode>VAT</ram:TypeCode>
+                    <ram:CategoryCode>S</ram:CategoryCode>
+                    <ram:RateApplicablePercent>19</ram:RateApplicablePercent>
+                </ram:ApplicableTradeTax>
+                <ram:SpecifiedTradeSettlementLineMonetarySummation>
+                    <ram:LineTotalAmount>300.00</ram:LineTotalAmount>
+                </ram:SpecifiedTradeSettlementLineMonetarySummation>
+            </ram:SpecifiedLineTradeSettlement>
+        </ram:IncludedSupplyChainTradeLineItem>
+        <ram:IncludedSupplyChainTradeLineItem>
+            <ram:AssociatedDocumentLineDocument>
+                <ram:LineID>3</ram:LineID>
+            </ram:AssociatedDocumentLineDocument>
+            <ram:SpecifiedTradeProduct>
+                <ram:SellerAssignedID>DW-SCHUL-02</ram:SellerAssignedID>
+                <ram:Name>Schulung Redaktionssystem</ram:Name>
+                <ram:Description>Eintägige Präsenzschulung für bis zu 8 Personen</ram:Description>
+            </ram:SpecifiedTradeProduct>
+            <ram:SpecifiedLineTradeAgreement>
+                <ram:NetPriceProductTradePrice>
+                    <ram:ChargeAmount>450.00</ram:ChargeAmount>
+                </ram:NetPriceProductTradePrice>
+            </ram:SpecifiedLineTradeAgreement>
+            <ram:SpecifiedLineTradeDelivery>
+                <ram:BilledQuantity unitCode="C62">2</ram:BilledQuantity>
+            </ram:SpecifiedLineTradeDelivery>
+            <ram:SpecifiedLineTradeSettlement>
+                <ram:ApplicableTradeTax>
+                    <ram:TypeCode>VAT</ram:TypeCode>
+                    <ram:CategoryCode>S</ram:CategoryCode>
+                    <ram:RateApplicablePercent>19</ram:RateApplicablePercent>
+                </ram:ApplicableTradeTax>
+                <ram:SpecifiedTradeSettlementLineMonetarySummation>
+                    <ram:LineTotalAmount>900.00</ram:LineTotalAmount>
+                </ram:SpecifiedTradeSettlementLineMonetarySummation>
+            </ram:SpecifiedLineTradeSettlement>
+        </ram:IncludedSupplyChainTradeLineItem>
+        <ram:ApplicableHeaderTradeAgreement>
+            <ram:BuyerReference>04011000-12345-34</ram:BuyerReference>
+            <ram:SellerTradeParty>
+                <ram:Name>Digitalwerk GmbH</ram:Name>
+                <ram:DefinedTradeContact>
+                    <ram:PersonName>Anna Berger</ram:PersonName>
+                    <ram:TelephoneUniversalCommunication>
+                        <ram:CompleteNumber>+49 40 1234567</ram:CompleteNumber>
+                    </ram:TelephoneUniversalCommunication>
+                    <ram:EmailURIUniversalCommunication>
+                        <ram:URIID>anna.berger@digitalwerk.example</ram:URIID>
+                    </ram:EmailURIUniversalCommunication>
+                </ram:DefinedTradeContact>
+                <ram:PostalTradeAddress>
+                    <ram:PostcodeCode>20457</ram:PostcodeCode>
+                    <ram:LineOne>Hafenstraße 12</ram:LineOne>
+                    <ram:CityName>Hamburg</ram:CityName>
+                    <ram:CountryID>DE</ram:CountryID>
+                </ram:PostalTradeAddress>
+                <ram:URIUniversalCommunication>
+                    <ram:URIID schemeID="EM">anna.berger@digitalwerk.example</ram:URIID>
+                </ram:URIUniversalCommunication>
+                <ram:SpecifiedTaxRegistration>
+                    <ram:ID schemeID="VA">DE123456789</ram:ID>
+                </ram:SpecifiedTaxRegistration>
+            </ram:SellerTradeParty>
+            <ram:BuyerTradeParty>
+                <ram:Name>Stadt Musterstadt</ram:Name>
+                <ram:PostalTradeAddress>
+                    <ram:PostcodeCode>12345</ram:PostcodeCode>
+                    <ram:LineOne>Rathausplatz 1</ram:LineOne>
+                    <ram:CityName>Musterstadt</ram:CityName>
+                    <ram:CountryID>DE</ram:CountryID>
+                </ram:PostalTradeAddress>
+                <ram:URIUniversalCommunication>
+                    <ram:URIID schemeID="EM">rechnung@musterstadt.example</ram:URIID>
+                </ram:URIUniversalCommunication>
+                <ram:SpecifiedTaxRegistration>
+                    <ram:ID schemeID="VA">DE987654321</ram:ID>
+                </ram:SpecifiedTaxRegistration>
+            </ram:BuyerTradeParty>
+            <ram:AdditionalReferencedDocument>
+                <ram:IssuerAssignedID>ANH-1</ram:IssuerAssignedID>
+                <ram:TypeCode>916</ram:TypeCode>
+                <ram:Name>Logo des Rechnungsstellers</ram:Name>
+                <ram:AttachmentBinaryObject mimeCode="image/png" filename="logo.png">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</ram:AttachmentBinaryObject>
+            </ram:AdditionalReferencedDocument>
+            <ram:AdditionalReferencedDocument>
+                <ram:IssuerAssignedID>ANH-2</ram:IssuerAssignedID>
+                <ram:URIID>https://example.org/nachweise/leistungsnachweis-2026-11.pdf</ram:URIID>
+                <ram:TypeCode>916</ram:TypeCode>
+            </ram:AdditionalReferencedDocument>
+        </ram:ApplicableHeaderTradeAgreement>
+        <ram:ApplicableHeaderTradeDelivery>
+            <ram:ActualDeliverySupplyChainEvent>
+                <ram:OccurrenceDateTime>
+                    <udt:DateTimeString format="102">20261204</udt:DateTimeString>
+                </ram:OccurrenceDateTime>
+            </ram:ActualDeliverySupplyChainEvent>
+        </ram:ApplicableHeaderTradeDelivery>
+        <ram:ApplicableHeaderTradeSettlement>
+            <ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>
+            <ram:SpecifiedTradeSettlementPaymentMeans>
+                <ram:TypeCode>58</ram:TypeCode>
+                <ram:PayeePartyCreditorFinancialAccount>
+                    <ram:IBANID>DE02120300000000202051</ram:IBANID>
+                </ram:PayeePartyCreditorFinancialAccount>
+                <ram:PayeeSpecifiedCreditorFinancialInstitution>
+                    <ram:BICID>BYLADEM1001</ram:BICID>
+                </ram:PayeeSpecifiedCreditorFinancialInstitution>
+            </ram:SpecifiedTradeSettlementPaymentMeans>
+            <ram:ApplicableTradeTax>
+                <ram:CalculatedAmount>513.00</ram:CalculatedAmount>
+                <ram:TypeCode>VAT</ram:TypeCode>
+                <ram:BasisAmount>2700.00</ram:BasisAmount>
+                <ram:CategoryCode>S</ram:CategoryCode>
+                <ram:RateApplicablePercent>19.00</ram:RateApplicablePercent>
+            </ram:ApplicableTradeTax>
+            <ram:SpecifiedTradePaymentTerms>
+                <ram:Description>Zahlbar innerhalb von 14 Tagen ohne Abzug.</ram:Description>
+                <ram:DueDateDateTime>
+                    <udt:DateTimeString format="102">20261219</udt:DateTimeString>
+                </ram:DueDateDateTime>
+            </ram:SpecifiedTradePaymentTerms>
+            <ram:SpecifiedTradeSettlementHeaderMonetarySummation>
+                <ram:LineTotalAmount>2700.00</ram:LineTotalAmount>
+                <ram:TaxBasisTotalAmount>2700.00</ram:TaxBasisTotalAmount>
+                <ram:TaxTotalAmount currencyID="EUR">513.00</ram:TaxTotalAmount>
+                <ram:GrandTotalAmount>3213.00</ram:GrandTotalAmount>
+                <ram:DuePayableAmount>3213.00</ram:DuePayableAmount>
+            </ram:SpecifiedTradeSettlementHeaderMonetarySummation>
+        </ram:ApplicableHeaderTradeSettlement>
+    </rsm:SupplyChainTradeTransaction>
+</rsm:CrossIndustryInvoice>

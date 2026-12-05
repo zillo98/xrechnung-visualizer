@@ -1,0 +1,11 @@
+# Build-Ergebnisse (werden mit build.bat erzeugt)
+runtime/
+app/*.class
+tools/*.class
+
+# Laufzeitdaten und lokale Sicherungen
+work/
+backup-*/
+
+# Original-Downloads der KoSIT-Komponenten (entpackt unter vendor/ enthalten)
+vendor/*.zip

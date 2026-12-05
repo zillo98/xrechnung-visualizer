@@ -1,0 +1,16 @@
+/dist
+/build
+/lib
+/reports
+/_vendor/*/project-mgmt
+/_vendor/*/xslt
+/download
+development.build.properties
+.vscode
+*.xpr
+.ant-targets-build.xml
+/xslt
+*.zipost
+/.project
+/.settings/
+.DS_Store

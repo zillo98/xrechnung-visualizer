@@ -1,0 +1,388 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<project basedir="." name="xrechnung-visualization" default="transform-to-visualization"
+    xmlns:resolver="antlib:org.apache.maven.resolver.ant">
+
+    <property name="xsbi.version" value="0.5.0-SNAPSHOT" />
+    <property name="xsbi.home" location="${basedir}/_vendor/xsbi-${xsbi.version}" />
+    <property name="xsbi.abu.dir" location="${xsbi.home}/abu" />
+    
+    <import file="${xsbi.abu.dir}/abu-common.xml" />
+    <include file="${xsbi.abu.dir}/abu-saxon-provider.xml" />
+    <include file="${xsbi.abu.dir}/abu-validator-provider.xml" />
+    <!-- Maven Artifact Resolver Ant Tasks; resolves the dependencies declared in pom.xml -->
+    <include file="${xsbi.abu.dir}/abu-marant.xml" />
+    
+    <!-- project directory structure -->
+    <property name="dist.dir" location="${basedir}/dist"/>
+    <property name="lib.dir" location="${basedir}/lib"/>
+    <property name="build.dir" location="${basedir}/build"/>
+    <property name="src.dir" location="${basedir}/src"/>
+    <property name="download.dir" location="${build.dir}/download"/>
+    <property name="resource.dir" location="${build.dir}/resources"/>
+
+    <property name="fop.config" value="conf/fop.xconf"/>
+
+    <!-- Naming -->
+    <property name="xr-visualization.version.full" value="2026-12-03"/>
+
+    <!-- Test resources -->
+    <property name="xrechnung.version.major.minor" value="3.0"/>
+    <property name="xrechnung.version.full" value="${xrechnung.version.major.minor}.2"/>
+
+    <property name="xse.component.repository.url"
+        value="https://projekte.kosit.org/api/v4/projects/356/packages/maven"/>
+    <property name="maven.central.url" value="https://repo1.maven.org/maven2/"/>
+
+    <!-- Validator Configuration XRechnung (version declared in pom.xml) -->
+    <property name="validator.config.proj.name" value="validator-configuration-xrechnung"/>
+    <property name="validator.config.zip"
+        value="xrechnung-${xrechnung.version.full}-validator-configuration.zip"/>
+    <!-- Validator Configuration XRechnung Repository -->
+    <property name="validator.repository.dir"
+        location="${build.dir}/xrechnung-configuration-repository"/>
+
+    <!-- vnu html validator (the artifact and its version are declared in pom.xml) -->
+    <property name="vnu.main.class" value="nu.validator.client.SimpleCommandLineValidator"/>
+
+    <property name="xr.testsuite.docs.download.url.base"
+        value="https://raw.githubusercontent.com/itplr-kosit/xrechnung-testsuite/master/src/test/business-cases"/>
+    <property name="test.src.dir" location="${src.dir}/test"/>
+    <property name="test.build.dir" location="${build.dir}/test"/>
+    <property name="test.docs.dir" location="${test.build.dir}/instances"/>
+    <property name="test.docs.positive.dir" location="${test.docs.dir}/positive"/>
+    <property name="test.docs.negative.dir" location="${test.docs.dir}/negative"/>
+    <property name="test.transformed.dir" location="${test.build.dir}/transformed"/>
+    <property name="test.transformed.html.dir" location="${test.build.dir}/html"/>
+    <property name="test.transformed.pdf.dir" location="${test.build.dir}/pdf"/>
+    <property name="test.reports.dir" location="${test.build.dir}/reports"/>
+
+    <property name="xr.testsuite.zip"
+        value="xrechnung-${xrechnung.version.full}-testsuite.zip"/>
+
+    <property name="xrechnung.xsd.ns"
+        value="urn:ce.eu:en16931:2017:xoev-de:kosit:standard:xrechnung-1"/>
+
+    <!-- build/env -->
+    <property name="project.group.id" value="de.xeinkauf" />
+    <property name="project.name.short" value="visualization" />
+    <property name="project.artifact.id"
+        value="xrechnung-${xrechnung.version.full}-visualization" />
+    <property name="project.artifact.zip.name"
+      value="${project.artifact.id}-${xr-visualization.version.full}.zip" />
+
+
+    <target name="init" depends="abu-common.init-directories" description="Initializes build directory structure and ISO timestamp">
+        <!-- Create timestamps -->
+        <tstamp>
+            <format property="build.date" pattern="yyyy-MM-dd"/>
+        </tstamp>
+        <echo>Build date: ${build.date}</echo>
+        <!-- Create the build directory structure used by compile -->
+        <mkdir dir="${download.dir}"/>
+        <mkdir dir="${test.docs.dir}"/>
+        <mkdir dir="${test.docs.positive.dir}"/>
+        <mkdir dir="${test.docs.negative.dir}"/>
+        <mkdir dir="${test.transformed.dir}"/>
+        <mkdir dir="${test.transformed.html.dir}"/>
+        <mkdir dir="${test.transformed.pdf.dir}"/>
+        <mkdir dir="${test.reports.dir}"/>
+        <mkdir dir="${validator.repository.dir}"/>
+
+        <available property="validator.repository.dir.available"
+            file="${validator.repository.dir}/scenarios.xml"/>
+
+        <available file="${lib.dir}/${validator.jar}" property="dep.validator.available"/>
+
+    </target>
+
+    <target name="provide-saxon" depends="abu-saxon-provider.provide-saxon" unless="abu.available.saxon"
+        description="Download Saxon-HE and add jar to library directory"/>
+
+    <target name="provide-validator" depends="abu-validator-provider.provide-validator" unless="dep.validator.available" />
+
+    <target name="provide-maven-dependencies" depends="init, abu-marant.load"
+        description="Resolve all dependencies declared in pom.xml: FOP and VNU as classpaths, the de.xeinkauf archives as files in the download directory">
+
+        <!-- Declaring remoterepos replaces the implicit default, so central must be listed too -->
+        <resolver:remoterepos id="xse.repos">
+            <remoterepo id="central" url="${maven.central.url}"/>
+            <remoterepo id="xse-component-repository" url="${xse.component.repository.url}"/>
+        </resolver:remoterepos>
+
+        <resolver:resolve>
+            <remoterepos refid="xse.repos"/>
+            <dependencies pomRef="pom"/>
+            <path refid="classpath.fop" scopes="runtime"/>
+            <path refid="classpath.vnu" scopes="test"/>
+            <!-- layout without version: the version lives in pom.xml and must not leak into
+                 file names that build.xml would then have to know about -->
+            <files refid="xse.artifacts" dir="${download.dir}"
+                layout="{artifactId}.{extension}" scopes="provided"/>
+        </resolver:resolve>
+    </target>
+
+    <target name="provide-validator-configuration" unless="validator.repository.dir.available"
+        depends="provide-maven-dependencies, provide-validator">
+        <unzip src="${download.dir}/${validator.config.zip}" dest="${validator.repository.dir}"/>
+    </target>
+
+
+    <!-- Local development override -->
+    <target name="retrieve-xr-testsuite-from-local-build" depends="provide-maven-dependencies"
+        if="develop.local.xr.testsuite">
+        <get src="${xr.testsuite.download.url.prefix}/${xr.testsuite.zip}" dest="${download.dir}"
+            verbose="true" skipexisting="false" usetimestamp="false" httpusecaches="false"/>
+    </target>
+
+    <target name="provide-testsuite"
+        depends="provide-maven-dependencies, retrieve-xr-testsuite-from-local-build"
+        description="Get data from xrechnung-testsuite for testing visualization">
+
+        <fail message="${xr.testsuite.zip} does not exist in download files">
+            <condition>
+                <not>
+                    <available file="${download.dir}/${xr.testsuite.zip}"/>
+                </not>
+            </condition>
+        </fail>
+
+        <copy todir="${test.docs.positive.dir}" verbose="true">
+            <fileset dir="${test.src.dir}/instances" includes="**/*.xml" excludes="**/wrong*.xml"/>
+        </copy>
+
+        <unzip src="${download.dir}/${xr.testsuite.zip}" dest="${test.docs.positive.dir}">
+            <patternset>
+                <include name="**/*.xml"/>
+                <exclude name="**/04.05a-INVOICE_uncefact.xml"/>
+            </patternset>
+            <flattenmapper/>
+        </unzip>
+
+    </target>
+
+
+    <target name="dependency-resolve"
+        depends="init, provide-maven-dependencies, provide-validator, provide-validator-configuration, provide-saxon, provide-testsuite">
+        <taskdef name="fop" classname="org.apache.fop.tools.anttasks.Fop">
+            <classpath>
+                <path refid="classpath.fop"/>
+                <fileset dir="${lib.dir}">
+                    <include name="${saxon.jar}"/>
+                </fileset>
+            </classpath>
+        </taskdef>
+    </target>
+
+
+    <target name="compile-negative-tests" depends="dependency-resolve"
+        description="add negative tests to test directory">
+        <copy todir="${test.docs.negative.dir}" verbose="true">
+            <fileset dir="${test.src.dir}" includes="**/wrong*.xml"/>
+        </copy>
+    </target>
+
+    <!-- Check that data from xrechnung-testsuite is valid -->
+    <target name="test-testsuite" depends="dependency-resolve"
+        description="Testsuite validation with Validator XRechnung Configuration">
+
+        <fail unless="validator.repository.dir"
+            message="You need to set validator.repository.dir=${validator.repository.dir} to a directory with full configuration including a scenarios.xml"/>
+
+
+        <echo>Creating validation reports ...</echo>
+        <java jar="${lib.dir}/${validator.jar}" failonerror="yes" fork="yes" dir="${basedir}">
+            <arg value="-s"/>
+            <arg value="${validator.repository.dir}/scenarios.xml"/>
+            <arg value="-r"/>
+            <arg value="${validator.repository.dir}"/>
+            <arg value="-h"/>
+            <arg value="-o"/>
+            <arg value="${test.reports.dir}"/>
+            <arg value="${test.docs.positive.dir}"/>
+        </java>
+    </target>
+
+    <target name="transform-ubl-invoice-to-xr" depends="dependency-resolve, compile-negative-tests">
+        <xslt basedir="${test.docs.dir}" destdir="${test.transformed.dir}"
+            style="${src.dir}/xsl/ubl-invoice-xr.xsl" includes="**/*ubl.xml" classpathref="cp.saxon.xslt">
+            <factory name="net.sf.saxon.TransformerFactoryImpl"/>
+            <chainedmapper>
+                <flattenmapper/>
+                <mapper type="glob" from="*.xml" to="*-xr.xml"/>
+            </chainedmapper>
+
+        </xslt>
+    </target>
+
+    <target name="transform-ubl-creditnote-to-xr" depends="dependency-resolve, compile-negative-tests">
+        <xslt basedir="${test.docs.dir}" destdir="${test.transformed.dir}"
+            style="${src.dir}/xsl/ubl-creditnote-xr.xsl" includes="**/*creditnote.xml" classpathref="cp.saxon.xslt">
+            <factory name="net.sf.saxon.TransformerFactoryImpl"/>
+            <chainedmapper>
+                <flattenmapper/>
+                <mapper type="glob" from="*.xml" to="*-xr.xml"/>
+            </chainedmapper>
+        </xslt>
+    </target>
+
+    <target name="transform-cii-to-xr" depends="dependency-resolve, compile-negative-tests">
+        <xslt basedir="${test.docs.dir}" destdir="${test.transformed.dir}"
+            style="${src.dir}/xsl/cii-xr.xsl" includes="**/*uncefact.xml" classpathref="cp.saxon.xslt">
+            <factory name="net.sf.saxon.TransformerFactoryImpl"/>
+            <chainedmapper>
+                <flattenmapper/>
+                <mapper type="glob" from="*.xml" to="*-xr.xml"/>
+            </chainedmapper>
+        </xslt>
+    </target>
+
+    <target name="transform-to-xr"
+        depends="dependency-resolve, transform-ubl-invoice-to-xr, transform-ubl-creditnote-to-xr, transform-cii-to-xr"
+        description="Calls transformation from all source formats to XR"/>
+
+
+    <target name="transform-xr-to-html" depends="transform-to-xr">
+        <xslt basedir="${test.transformed.dir}" destdir="${test.transformed.html.dir}"
+            style="${src.dir}/xsl/xrechnung-html.xsl" includes="**/*.xml" classpathref="cp.saxon.xslt">
+            <factory name="net.sf.saxon.TransformerFactoryImpl"/>
+            <mapper type="glob" from="*.xml" to="*.html"/>
+        </xslt>
+
+        <xslt basedir="${test.transformed.dir}" destdir="${test.transformed.html.dir}-en"
+            style="${src.dir}/xsl/xrechnung-html.xsl" includes="**/*.xml" classpathref="cp.saxon.xslt">
+            <factory name="net.sf.saxon.TransformerFactoryImpl"/>
+            <param name="lang" type="STRING" expression="en"/>
+            <mapper type="glob" from="*.xml" to="*.html"/>
+        </xslt>
+    </target>
+
+
+    <target name="transform-xr-to-pdf" depends="transform-to-xr, dependency-resolve">
+        <echo message="Transforming PDF with profile=${fop.config}"/>
+        <xslt basedir="${test.transformed.dir}" destdir="${test.transformed.pdf.dir}"
+            style="${src.dir}/xsl/xr-pdf.xsl" includes="**/*.xml" classpathref="cp.saxon.xslt">
+            <factory name="net.sf.saxon.TransformerFactoryImpl"/>
+            <param name="foengine" type="STRING" expression="fop"/>
+            <mapper type="glob" from="*.xml" to="*.fo"/>
+        </xslt>
+
+        <fop format="application/pdf" outdir="${test.transformed.pdf.dir}" messagelevel="debug"
+            userconfig="${fop.config}">
+            <fileset dir="${test.transformed.pdf.dir}">
+                <include name="*.fo"/>
+            </fileset>
+        </fop>
+
+        <xslt basedir="${test.transformed.dir}" destdir="${test.transformed.pdf.dir}-tabular"
+            style="${src.dir}/xsl/xr-pdf.xsl" includes="**/*.xml" classpathref="cp.saxon.xslt">
+            <factory name="net.sf.saxon.TransformerFactoryImpl"/> 
+            <param name="foengine" type="STRING" expression="fop"/>           
+            <param name="invoiceline-layout" type="STRING" expression="tabular"/>
+            <mapper type="glob" from="*.xml" to="*.fo"/>
+        </xslt>
+
+        <fop format="application/pdf" outdir="${test.transformed.pdf.dir}-tabular"
+            messagelevel="debug" userconfig="${fop.config}">
+            <fileset dir="${test.transformed.pdf.dir}-tabular">
+                <include name="*.fo"/>
+            </fileset>
+        </fop>
+
+        <xslt basedir="${test.transformed.dir}" destdir="${test.transformed.pdf.dir}-tabular-en"
+            style="${src.dir}/xsl/xr-pdf.xsl" includes="**/*.xml" classpathref="cp.saxon.xslt">
+            <factory name="net.sf.saxon.TransformerFactoryImpl"/>            
+            <param name="foengine" type="STRING" expression="fop"/>
+            <param name="invoiceline-layout" type="STRING" expression="tabular"/>
+            <param name="lang" type="STRING" expression="en"/>
+            <mapper type="glob" from="*.xml" to="*.fo"/>
+        </xslt>
+
+        <fop format="application/pdf" outdir="${test.transformed.pdf.dir}-tabular-en"
+            messagelevel="debug" userconfig="${fop.config}">
+            <fileset dir="${test.transformed.pdf.dir}-tabular-en">
+                <include name="*.fo"/>
+            </fileset>
+        </fop>
+    </target>
+
+    <target name="transform-to-visualization" depends="transform-xr-to-html, transform-xr-to-pdf"
+        description="Performs visualization to all media and variants like tabular output and multi-lang"/>
+
+    <target name="test-xr-transformation" depends="transform-to-xr"
+        description="All XR documents must be valid against XML Schema">
+        <schemavalidate fullchecking="yes" failonerror="yes" warn="true" lenient="false">
+            <schema namespace="${xrechnung.xsd.ns}"
+                file="${src.dir}/xsd/xrechnung-semantic-model.xsd"/>
+            <fileset dir="${test.transformed.dir}" includes="*.xml"/>
+        </schemavalidate>
+    </target>
+
+    <target name="test-html" depends="dependency-resolve,transform-xr-to-html"
+        description="Tests HTML generation with VNU by W3C">
+        <echo>Validating HTML with VNU ${pom.properties.vnu.version}</echo>
+        <java classname="${vnu.main.class}" failonerror="false" fork="yes" dir="${basedir}"
+            logerror="true">
+            <classpath refid="classpath.vnu"/>
+            <arg value="--skip-non-html"/>
+            <arg value="${test.transformed.html.dir}"/>
+        </java>
+    </target>
+
+    <target name="test-pdf" depends="transform-xr-to-pdf"
+        description="Currently, does nothing else but call transform-xr-to-pdf"/>
+
+
+    <!-- Just testing that task schemavalidate works cause it does not emit any
+        message on success -->
+    <target name="direct-test-transformation">
+        <schemavalidate fullchecking="yes" failonerror="yes" warn="true" lenient="false">
+            <fileset dir="${test.transformed.dir}" includes="*.xml"/>
+            <schema namespace="${xrechnung.xsd.ns}"
+                file="${src.dir}/xsd/xrechnung-semantic-model.xsd"/>
+        </schemavalidate>
+    </target>
+
+
+
+    <target name="test"
+        depends="dependency-resolve, compile-negative-tests, test-testsuite, test-xr-transformation, test-html, test-pdf"
+        description="Validates source UBL or CII XML against XRechnung, transforms to XR Sem Model and schema validates results and transforms and test HTML and PDF visualization"/>
+
+    <target name="release-env-file" depends="dependency-resolve">
+        <property name="build.env.file" value="${build.dir}/build.env" />
+
+        <loadresource property="project.group.id.path">
+            <concat>${project.group.id}</concat>
+            <filterchain>
+                <replaceregex pattern="\." replace="/" />
+            </filterchain>
+        </loadresource>
+
+        <echo file="${build.env.file}" append="false" encoding="UTF-8"
+          message="GROUP_ID=${project.group.id}${line.separator}" />
+        <echo file="${build.env.file}" append="true" encoding="UTF-8"
+          message="ARTIFACT_ID=${project.artifact.id}${line.separator}" />
+        <echo file="${build.env.file}" append="true" encoding="UTF-8"
+          message="PACKAGE_VERSION=${xr-visualization.version.full}${line.separator}" />
+        <echo file="${build.env.file}" append="true" encoding="UTF-8"
+          message="PACKAGE_BINARY=${project.artifact.zip.name}${line.separator}" />
+        <echo file="${build.env.file}" append="true" encoding="UTF-8"
+          message="MAVEN_PACKAGE_NAME=${project.group.id.path}/${project.artifact.id}${line.separator}" />
+    </target>
+
+    <target name="dist-only">
+        <zip
+            destfile="${dist.dir}/${project.artifact.zip.name}">
+
+            <zipfileset dir="${src.dir}" excludes="README.md"/>
+            <zipfileset dir="." includes="README.md CHANGELOG.md"/>
+            <zipfileset dir="doc" prefix="doc"/>
+            <zipfileset dir="conf" prefix="conf" />
+        </zip>
+    </target>
+
+    <target name="dist" depends="test,dist-only" /> 
+
+    <target name="release" depends="release-env-file, dist"> </target>
+
+</project>

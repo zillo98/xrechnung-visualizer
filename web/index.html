@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>XRechnung Viewer</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">€</div>
+    <div>
+      <h1>XRechnung Viewer</h1>
+      <div class="badges">
+        <span class="badge">KoSiT Validator 1.6.3</span>
+        <span class="badge">Prüfkonfiguration XRechnung 3.0.2</span>
+        <span class="badge">Visualisierung v2026-12-03</span>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <!-- Dropzone -->
+  <section id="dropzone" class="dropzone">
+    <div class="dz-inner" id="dz-inner">
+      <div class="dz-icon">📄</div>
+      <h2>Rechnung hierher ziehen</h2>
+      <p>XML-Dateien (<strong>XRechnung</strong>, CII oder UBL) und <strong>ZUGFeRD-/Factur-X-PDFs</strong> werden geprüft und visualisiert.</p>
+      <div class="dz-actions">
+        <button id="btn-browse" class="btn primary">Datei auswählen…</button>
+        <span id="sample-list" class="sample-list"></span>
+      </div>
+      <input type="file" id="file-input" accept=".xml,.pdf,text/xml,application/xml,application/pdf" hidden>
+    </div>
+    <div id="dz-error" class="dz-error" hidden></div>
+  </section>
+
+  <!-- Result -->
+  <section id="result" hidden>
+    <div id="status-banner" class="status"></div>
+
+    <div class="layout">
+      <aside class="side">
+        <!-- Diagramm -->
+        <div class="card">
+          <h3>Verfahrensablauf</h3>
+          <div id="flow" class="flow"></div>
+        </div>
+
+        <!-- Parteien -->
+        <div class="card">
+          <h3>Parteien</h3>
+          <div id="parties"></div>
+        </div>
+
+        <!-- Dokument -->
+        <div class="card">
+          <h3>Dokument</h3>
+          <table class="kv" id="doc-kv"></table>
+        </div>
+
+        <!-- Anlagen -->
+        <div class="card" id="attach-card" hidden>
+          <h3>Anlagen &amp; Zusatzdokumente</h3>
+          <div id="attachments"></div>
+        </div>
+
+        <!-- Zahlungsangabe -->
+        <div class="card" id="payment-card" hidden>
+          <h3>Zahlungsangabe</h3>
+          <table class="kv" id="payment-kv"></table>
+        </div>
+
+        <!-- MWST -->
+        <div class="card">
+          <h3>Mehrwertsteuer</h3>
+          <table class="tbl" id="vat-table">
+            <thead><tr><th>Kategorie</th><th class="r" title="Bemessungsgrundlage">Basis</th><th class="r" title="Steuersatz">Satz</th><th class="r">Betrag</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+
+        <!-- Rabatte/Auflagen -->
+        <div class="card" id="doc-level-card" hidden>
+          <h3>Rabatte &amp; Zuschläge (Dokumentebene)</h3>
+          <div id="doc-level"></div>
+        </div>
+      </aside>
+
+      <div class="main-col">
+        <!-- KPI -->
+        <div id="kpis" class="kpis"></div>
+
+        <!-- Positionen -->
+        <div class="card">
+          <h3>Rechnungspositionen <span id="line-count" class="count"></span></h3>
+          <div class="tbl-wrap">
+            <table class="tbl" id="lines-table">
+              <thead><tr>
+                <th>Pos.</th><th>Bezeichnung</th><th class="r">Menge</th><th>Einheit</th>
+                <th class="r">Nettopreis</th><th class="r">Betrag</th>
+              </tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tabs -->
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="validation">Prüfbericht <span id="val-count" class="pill"></span></button>
+          <button class="tab-btn" data-tab="official">Offizielle KoSIT-Darstellung</button>
+          <button class="tab-btn" data-tab="report">Offizieller Prüfbericht</button>
+          <button class="tab-btn" data-tab="xml">XML-Quelltext</button>
+        </div>
+        <div id="tab-validation" class="tab-pane active">
+          <div class="val-toolbar">
+            <button class="btn small active" data-sev="all" id="btn-sev-all">Alle</button>
+            <button class="btn small" data-sev="error">Fehler</button>
+            <button class="btn small" data-sev="warning">Warnungen</button>
+            <button class="btn small" data-sev="info">Hinweise</button>
+          </div>
+          <div id="validation"></div>
+        </div>
+        <div id="tab-official" class="tab-pane">
+          <div class="official-note">
+            Offizielle HTML-Darstellung der <strong>KoSIT-Visualisierungskomponente</strong>.
+            Hinweis: Eine Visualisierung ist <em>keine</em> gültige XRechnung — archivpflichtig bleibt die XML-Datei.
+          </div>
+          <!-- allow-downloads: die Anlagen-Links der KoSIT-Darstellung laden per Skript herunter -->
+          <iframe id="official-frame" title="Offizielle KoSIT-Darstellung" sandbox="allow-scripts allow-downloads"></iframe>
+        </div>
+        <div id="tab-report" class="tab-pane">
+          <div class="official-note">
+            Im Originalformat erzeugter Prüfbericht des <strong>KoSIT-Validators</strong> (XRechnung-Prüfkonfiguration 3.0.2).
+          </div>
+          <iframe id="report-frame" title="Offizieller Prüfbericht" sandbox="allow-scripts"></iframe>
+        </div>
+        <div id="tab-xml" class="tab-pane">
+          <div class="official-note" id="xml-meta"></div>
+          <pre class="xml-view" id="xml-view"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <p>Geprüft mit dem offiziellen <a href="https://github.com/itplr-kosit/validator" target="_blank" rel="noopener">KoSIT-Validator</a> und der
+  <a href="https://github.com/itplr-kosit/validator-configuration-xrechnung" target="_blank" rel="noopener">XRechnung-Prüfkonfiguration 3.0.2</a>;
+  dargestellt mit der <a href="https://github.com/itplr-kosit/xrechnung-visualization" target="_blank" rel="noopener">KoSIT-Visualisierungskomponente</a>.
+  Alle Komponenten: Apache-2.0 (KoSIT). Dateien werden nicht an Dritte übertragen.</p>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

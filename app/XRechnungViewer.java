@@ -1,0 +1,954 @@
+import com.sun.net.httpserver.*;
+import de.kosit.validationtool.api.Check;
+import de.kosit.validationtool.api.Configuration;
+import de.kosit.validationtool.api.InputFactory;
+import de.kosit.validationtool.api.Result;
+import de.kosit.validationtool.impl.DefaultCheck;
+import de.kosit.validationtool.impl.xml.ProcessorProvider;
+import net.sf.saxon.s9api.*;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDDocumentNameDictionary;
+import org.apache.pdfbox.pdmodel.PDEmbeddedFilesNameTreeNode;
+import org.apache.pdfbox.pdmodel.common.filespecification.PDComplexFileSpecification;
+import org.apache.pdfbox.pdmodel.common.filespecification.PDEmbeddedFile;
+import org.w3c.dom.*;
+import javax.xml.parsers.*;
+import javax.xml.transform.*;
+import javax.xml.transform.dom.DOMSource;
+import javax.xml.transform.stream.StreamResult;
+import javax.xml.transform.stream.StreamSource;
+import java.io.*;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.Executors;
+
+/**
+ * XRechnung Viewer – lokaler Webserver.
+ * Nutzt ausschließlich offizielle KoSIT-Komponenten:
+ *  - xrechnung-visualization (XSLT) fuer die Darstellung
+ *  - KoSIT-Validator + XRechnung-Pruefkonfiguration 3.0.2 fuer die Pruefung
+ */
+public class XRechnungViewer {
+
+    static final String NS_XR = "urn:ce.eu:en16931:2017:xoev-de:kosit:standard:xrechnung-1";
+    static final String NS_HTML = "http://www.w3.org/1999/xhtml";
+
+    static Path home, xslDir, confDir, webDir, samplesDir;
+    static Processor saxon;
+    /** KoSIT-Validator, einmal geladen und im selben Prozess genutzt (thread-safe); null, wenn das Laden scheiterte. */
+    static Check validator;
+    static String validatorLoadError;
+    /**
+     * Eigene Threads fuer die Validierung, damit eine haengende Pruefung per Zeitlimit
+     * abgebrochen werden kann und nicht den HTTP-Thread blockiert. Begrenzt, damit
+     * steckengebliebene Pruefungen nicht beliebig viel CPU binden.
+     */
+    static final java.util.concurrent.ExecutorService VALIDATION_POOL = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "validation");
+        t.setDaemon(true);
+        return t;
+    });
+    static final int VALIDATION_TIMEOUT_S = Integer.getInteger("validation.timeout", 120);
+    static XsltExecutable xCii, xUblInv, xUblCn, xHtml;
+    static final int PORT = Integer.getInteger("port", 8127);
+    /** Erlaubte Host-Header: schuetzt vor DNS-Rebinding (fremde Domain, die auf 127.0.0.1 zeigt). */
+    static final Set<String> ALLOWED_HOSTS = Set.of("127.0.0.1:" + PORT, "localhost:" + PORT);
+    /**
+     * Pflicht-Header fuer Uploads. Fremde Webseiten koennen ihn nur mit CORS-Preflight senden,
+     * den dieser Server nie erlaubt – damit sind Cross-Site-Uploads blockiert.
+     */
+    static final String UPLOAD_HEADER = "X-Requested-With", UPLOAD_HEADER_VALUE = "XRechnungViewer";
+
+    /** Zwischenspeicher fuer Anhaenge (BG-24): Analyse-ID -> Dateien. */
+    record Att(byte[] data, String mime, String filename) {}
+    static final Map<String, List<Att>> ATT_CACHE = Collections.synchronizedMap(
+            new LinkedHashMap<>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, List<Att>> e) { return size() > 40; }
+            });
+
+    public static void main(String[] args) throws Exception {
+        home = Paths.get(System.getProperty("app.home", ".")).toAbsolutePath().normalize();
+        xslDir = home.resolve("vendor/visualization/xrechnung-visualization-v2026-12-03/src/xsl");
+        confDir = home.resolve("vendor/config");
+        webDir = home.resolve("web");
+        samplesDir = home.resolve("samples");
+
+        // KoSIT-Validator mit der XRechnung-Pruefkonfiguration laden (wie die CLI:
+        // gehaerteter Saxon-Processor, Aufloesung nur innerhalb von vendor/config)
+        // Scheitert das, laeuft die App ohne Pruefung weiter (Visualisierung bleibt nutzbar).
+        try {
+            Processor validatorProcessor = ProcessorProvider.getProcessor();
+            Configuration valConf = Configuration.load(
+                    confDir.resolve("scenarios.xml").toUri(), confDir.toUri()).build(validatorProcessor);
+            validator = new DefaultCheck(validatorProcessor, valConf);
+        } catch (Throwable t) {
+            validatorLoadError = t.toString();
+            System.err.println("WARNUNG: Validator konnte nicht geladen werden - Pruefung deaktiviert: " + t);
+        }
+
+        saxon = new Processor(false);
+        XsltCompiler c = saxon.newXsltCompiler();
+        xCii = c.compile(new StreamSource(xslDir.resolve("cii-xr.xsl").toFile()));
+        xUblInv = c.compile(new StreamSource(xslDir.resolve("ubl-invoice-xr.xsl").toFile()));
+        xUblCn = c.compile(new StreamSource(xslDir.resolve("ubl-creditnote-xr.xsl").toFile()));
+        xHtml = c.compile(new StreamSource(xslDir.resolve("xrechnung-html.xsl").toFile()));
+
+        HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", PORT), 0);
+        srv.setExecutor(Executors.newFixedThreadPool(6));
+        srv.createContext("/", XRechnungViewer::handle);
+        srv.start();
+        System.out.println("XRechnung Viewer laeuft: http://127.0.0.1:" + PORT);
+        // optionaler Auto-Open via Flag
+        if (System.getProperty("open") != null) {
+            try { new ProcessBuilder("cmd", "/c", "start", "", "http://127.0.0.1:" + PORT).start(); } catch (Exception ignored) {}
+        }
+    }
+
+    /* ------------------------------- HTTP ------------------------------- */
+
+    static void handle(HttpExchange ex) {
+        try {
+            String host = ex.getRequestHeaders().getFirst("Host");
+            if (host == null || !ALLOWED_HOSTS.contains(host.toLowerCase(Locale.ROOT))) {
+                send(ex, 403, "text/plain; charset=utf-8", "Unzulaessiger Host");
+                return;
+            }
+            String path = ex.getRequestURI().getPath();
+            if (path.startsWith("/api/")) { api(ex, path); return; }
+            if (path.equals("/") || path.isEmpty()) path = "/index.html";
+            Path f = webDir.resolve(path.substring(1)).normalize();
+            if (!f.startsWith(webDir) || !Files.isRegularFile(f)) { send(ex, 404, "text/plain", "Not found"); return; }
+            String ct = f.toString().endsWith(".css") ? "text/css; charset=utf-8"
+                    : f.toString().endsWith(".js") ? "application/javascript; charset=utf-8"
+                    : "text/html; charset=utf-8";
+            send(ex, 200, ct, Files.readAllBytes(f));
+        } catch (Exception e) {
+            try { sendJson(ex, 500, err(e.toString())); } catch (Exception ignored) {}
+        } finally { ex.close(); }
+    }
+
+    static void api(HttpExchange ex, String path) throws Exception {
+        switch (path) {
+            case "/api/samples" -> sendJson(ex, 200, samples());
+            case "/api/sample" -> {
+                String id = q(ex, "id");
+                Path f = samplesDir.resolve(id == null ? "" : id).normalize();
+                if (!f.startsWith(samplesDir) || !Files.isRegularFile(f)) { sendJson(ex, 404, err("Sample nicht gefunden")); return; }
+                send(ex, 200, "application/xml; charset=utf-8", Files.readAllBytes(f));
+            }
+            case "/api/analyze" -> analyze(ex);
+            case "/api/attachment" -> attachment(ex);
+            default -> sendJson(ex, 404, err("Unbekannter Endpunkt"));
+        }
+    }
+
+    static void analyze(HttpExchange ex) throws Exception {
+        if (!"POST".equals(ex.getRequestMethod())) { sendJson(ex, 405, err("POST erwartet")); return; }
+        if (!UPLOAD_HEADER_VALUE.equals(ex.getRequestHeaders().getFirst(UPLOAD_HEADER))) {
+            sendJson(ex, 403, err("Upload nur über die Oberfläche des XRechnung Viewers erlaubt."));
+            return;
+        }
+        byte[] raw = ex.getRequestBody().readNBytes(20 * 1024 * 1024);
+        String name = q(ex, "name");
+        if (name == null || name.isBlank()) name = "rechnung.xml";
+        long t0 = System.currentTimeMillis();
+        try {
+            Map<String, Object> res = process(raw, name);
+            res.put("ms", System.currentTimeMillis() - t0);
+            sendJson(ex, 200, res);
+        } catch (IllegalArgumentException e) {
+            sendJson(ex, 400, err(e.getMessage()));
+        } catch (org.xml.sax.SAXParseException e) {
+            sendJson(ex, 400, err("XML ist nicht wohlgeformt (Zeile " + e.getLineNumber()
+                    + ", Spalte " + e.getColumnNumber() + "): " + e.getMessage()));
+        } catch (Exception | StackOverflowError | OutOfMemoryError e) {
+            // auch Errors abfangen: sonst wird die Verbindung ohne Antwort geschlossen
+            StringWriter sw = new StringWriter(); e.printStackTrace(new PrintWriter(sw));
+            sendJson(ex, 500, err("Verarbeitung fehlgeschlagen: " + (e.getMessage() != null ? e.getMessage() : e.toString()) + "\n" + shortTrace(sw.toString())));
+        }
+    }
+
+    /* ----------------------------- Pipeline ----------------------------- */
+
+    static Map<String, Object> process(byte[] original, String name) throws Exception {
+        byte[] raw = original;
+        String container = "XML";
+        String embeddedName = null;
+        if (original.length > 4 && original[0] == '%' && original[1] == 'P' && original[2] == 'D' && original[3] == 'F') {
+            Object[] att = extractPdfAttachment(original);
+            if (att == null) throw new IllegalArgumentException(
+                    "Das PDF enthält keine eingebettete Rechnungs-XML (kein ZUGFeRD-/Factur-X-Dokument).");
+            raw = (byte[]) att[0];
+            embeddedName = (String) att[1];
+            container = "PDF (ZUGFeRD/Factur-X)";
+        }
+        Document src = parseXml(raw);
+        Element root = src.getDocumentElement();
+        String ns = root.getNamespaceURI() == null ? "" : root.getNamespaceURI();
+        String ln = root.getLocalName();
+
+        XsltExecutable stage1;
+        String format;
+        if ("urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100".equals(ns)) {
+            stage1 = xCii; format = "CII (UN/CEFACT)";
+        } else if ("urn:oasis:names:specification:ubl:schema:xsd:Invoice-2".equals(ns)) {
+            stage1 = xUblInv; format = "UBL Invoice";
+        } else if ("urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2".equals(ns)) {
+            stage1 = xUblCn; format = "UBL CreditNote";
+        } else {
+            throw new IllegalArgumentException("Unbekanntes Format: <" + ln + "> (Namespace " + ns
+                    + "). Erwartet: XRechnung als CII (CrossIndustryInvoice) oder UBL (Invoice/CreditNote).");
+        }
+
+        // Stufe 1: Quelldokument -> semantisches Modell (KoSIT-XSLT)
+        String semanticXml = transformToXml(stage1, new DOMSource(src), Map.of());
+        Document sem = parseXml(semanticXml.getBytes(StandardCharsets.UTF_8));
+        Element invoice = sem.getDocumentElement();
+
+        // Stufe 2: semantisches Modell -> offizielles HTML (KoSIT-XSLT)
+        Map<QName, XdmValue> htmlParams = new HashMap<>();
+        htmlParams.put(new QName("lang"), new XdmAtomicValue("de"));
+        String officialHtml = transformToString(xHtml, new DOMSource(sem), htmlParams);
+
+        // Validierung gegen offizielle XRechnung-Pruefkonfiguration
+        Map<String, Object> validation = validate(raw, name);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("format", format);
+        out.put("container", container);
+        if (embeddedName != null) out.put("embeddedName", embeddedName);
+        out.put("fileName", name);
+        out.put("sizeBytes", original.length);
+        out.put("sourceXml", new String(raw, StandardCharsets.UTF_8));
+        out.put("validation", validation);
+        out.put("officialHtml", officialHtml);
+
+        List<Att> atts = new ArrayList<>();
+        Map<String, Object> modelMap = model(invoice, atts, src);
+        String analysisId = UUID.randomUUID().toString();
+        if (!atts.isEmpty()) ATT_CACHE.put(analysisId, atts);
+        out.put("analysisId", analysisId);
+        out.put("model", modelMap);
+        return out;
+    }
+
+    /** Liefert einen Anhang (BG-24) aus dem Zwischenspeicher. */
+    static void attachment(HttpExchange ex) throws IOException {
+        String id = q(ex, "id");
+        int idx = num(q(ex, "i"));
+        List<Att> list = id == null ? null : ATT_CACHE.get(id);
+        if (list == null || idx < 0 || idx >= list.size()) {
+            send(ex, 404, "text/plain; charset=utf-8", "Anhang nicht gefunden oder abgelaufen.");
+            return;
+        }
+        Att a = list.get(idx);
+        // MIME-Typ stammt aus der (fremden) Rechnung: nur harmlose Typen inline anzeigen,
+        // alles andere (HTML, SVG, XML, ...) als Download – sonst liefe z.B. ein HTML-Anhang
+        // mit Skript im Ursprung der App (127.0.0.1:8127).
+        String mime = normalizeMime(a.mime());
+        boolean inline = INLINE_ATTACHMENT_TYPES.contains(mime);
+        String fn = (a.filename() == null || a.filename().isBlank()) ? ("anhang-" + idx) : a.filename();
+        String safe = fn.replaceAll("[\\r\\n\"]", "_");
+        String disp = (inline ? "inline" : "attachment") + "; filename=\"" + safe + "\"; filename*=UTF-8''"
+                + java.net.URLEncoder.encode(fn, StandardCharsets.UTF_8).replace("+", "%20");
+        Headers h = ex.getResponseHeaders();
+        h.set("Content-Disposition", disp);
+        // Eigener, skriptloser Ursprung; ausgenommen PDF, weil Browser den PDF-Viewer
+        // in sandboxed Dokumenten blockieren (PDF-Viewer laeuft ohnehin isoliert).
+        if (!"application/pdf".equals(mime)) h.set("Content-Security-Policy", "sandbox");
+        send(ex, 200, inline ? mime : "application/octet-stream", a.data());
+    }
+
+    /** Anhangtypen, die der Browser direkt anzeigen darf (XRechnung erlaubt u.a. PDF, PNG, JPEG, CSV). */
+    static final Set<String> INLINE_ATTACHMENT_TYPES = Set.of(
+            "application/pdf", "image/png", "image/jpeg", "image/gif", "text/plain", "text/csv");
+
+    /** Gaengige nicht-kanonische MIME-Typen aus der Praxis. */
+    static final Map<String, String> MIME_ALIASES = Map.of(
+            "image/jpg", "image/jpeg", "image/pjpeg", "image/jpeg", "image/x-png", "image/png");
+
+    /** MIME-Typ ohne Parameter, klein geschrieben, Aliase auf den kanonischen Typ abgebildet. */
+    static String normalizeMime(String mime) {
+        String m = mime == null ? "" : mime.split(";")[0].trim().toLowerCase(Locale.ROOT);
+        return MIME_ALIASES.getOrDefault(m, m);
+    }
+
+    /**
+     * Liest die eingebettete Rechnungs-XML aus einem ZUGFeRD-/Factur-X-PDF (PDF/A-3).
+     * Bevorzugt Dateianhaenge mit ZUGFeRD-/factur-x-/XRechnung-Namen, sonst text/xml.
+     */
+    static Object[] extractPdfAttachment(byte[] pdf) {
+        try (PDDocument doc = Loader.loadPDF(pdf)) {
+            PDDocumentNameDictionary names = new PDDocumentNameDictionary(doc.getDocumentCatalog());
+            PDEmbeddedFilesNameTreeNode tree = names.getEmbeddedFiles();
+            if (tree == null) return null;
+            Map<String, PDComplexFileSpecification> map = tree.getNames();
+            if (map == null || map.isEmpty()) return null;
+
+            PDComplexFileSpecification preferred = null;
+            String preferredName = null;
+            PDComplexFileSpecification anyXml = null;
+            String anyXmlName = null;
+
+            for (var e : map.entrySet()) {
+                PDComplexFileSpecification fs = e.getValue();
+                if (fs == null) continue;
+                String k = e.getKey() == null ? "" : e.getKey().toLowerCase(Locale.ROOT);
+                boolean isXml = k.endsWith(".xml");
+                if (isXml && (k.contains("zugferd") || k.contains("factur-x") || k.contains("xrechnung") || k.contains("order-x"))) {
+                    preferred = fs; preferredName = e.getKey(); break;
+                }
+                if (isXml && anyXml == null) { anyXml = fs; anyXmlName = e.getKey(); }
+            }
+            PDComplexFileSpecification pick = preferred != null ? preferred : anyXml;
+            String pickName = preferred != null ? preferredName : anyXmlName;
+            if (pick == null) return null;
+            PDEmbeddedFile ef = pick.getEmbeddedFile();
+            if (ef == null) return null;
+            return new Object[]{ ef.toByteArray(), pickName };
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static String transformToXml(XsltExecutable x, Source src, Map<QName, XdmValue> params) throws SaxonApiException {
+        Xslt30Transformer t = x.load30();
+        if (!params.isEmpty()) t.setStylesheetParameters(params);
+        StringWriter sw = new StringWriter();
+        Serializer ser = saxon.newSerializer(sw);
+        t.applyTemplates(src, ser);
+        return sw.toString();
+    }
+
+    static String transformToString(XsltExecutable x, Source src, Map<QName, XdmValue> params) throws SaxonApiException {
+        Xslt30Transformer t = x.load30();
+        if (!params.isEmpty()) t.setStylesheetParameters(params);
+        StringWriter sw = new StringWriter();
+        Serializer ser = saxon.newSerializer(sw);
+        ser.setOutputProperty(Serializer.Property.METHOD, "html");
+        ser.setOutputProperty(Serializer.Property.ENCODING, "UTF-8");
+        t.applyTemplates(src, ser);
+        return sw.toString();
+    }
+
+    /* ----------------------------- Validator ---------------------------- */
+
+    static Map<String, Object> validate(byte[] raw, String name) {
+        if (validator == null) return validationFailed("Validator nicht verfügbar: " + validatorLoadError);
+        java.util.concurrent.Future<Result> job = null;
+        try {
+            job = VALIDATION_POOL.submit(() -> validator.checkInput(InputFactory.read(raw, name)));
+            Result result = job.get(VALIDATION_TIMEOUT_S, java.util.concurrent.TimeUnit.SECONDS);
+            Document rep = result.getReportDocument();
+            if (rep == null) return validationFailed("Der Validator hat keinen Bericht erzeugt.\n"
+                    + tail(String.join("\n", result.getProcessingErrors()), 2000));
+            Map<String, Object> v = new LinkedHashMap<>();
+            // Empfehlung des Validators (accept/reject); Warnungen allein fuehren nicht zur Ablehnung
+            v.put("valid", result.isAcceptable());
+            parseReport(rep, v);
+            return v;
+        } catch (java.util.concurrent.TimeoutException e) {
+            job.cancel(true);
+            return validationFailed("Validierung abgebrochen: Zeitlimit von " + VALIDATION_TIMEOUT_S + " s überschritten.");
+        } catch (java.util.concurrent.ExecutionException e) {
+            // Fehler (auch StackOverflowError/OutOfMemoryError) aus dem Validierungs-Thread
+            Throwable c = e.getCause() == null ? e : e.getCause();
+            return validationFailed("Validierung fehlgeschlagen: " + (c.getMessage() != null ? c.getMessage() : c.toString()));
+        } catch (Exception e) {
+            return validationFailed("Validierung fehlgeschlagen: " + e.getMessage());
+        }
+    }
+
+    static Map<String, Object> validationFailed(String error) {
+        Map<String, Object> v = new LinkedHashMap<>();
+        v.put("valid", false);
+        v.put("scenario", null);
+        v.put("messages", List.of());
+        v.put("summary", Map.of("error", 0, "warning", 0, "information", 0));
+        v.put("reportHtml", null);
+        v.put("error", error);
+        return v;
+    }
+
+    static void parseReport(Document rep, Map<String, Object> v) {
+        Element repEl = rep.getDocumentElement();
+
+        String scenario = null;
+        for (Element e : all(repEl, "scenario")) {
+            for (Element n : all(e, "name")) { scenario = n.getTextContent().trim(); break; }
+            if (scenario != null) break;
+        }
+        v.put("scenario", scenario);
+
+        // explanation = offizieller HTML-Pruefbericht (liegt unter rep:assessment/rep:accept|reject)
+        List<Element> explList = all(repEl, "explanation");
+        Element expl = explList.isEmpty() ? null : explList.get(0);
+        String reportHtml = null;
+        List<Object> messages = new ArrayList<>();
+        Map<String, Integer> summary = new LinkedHashMap<>(Map.of("error", 0, "warning", 0, "information", 0));
+        List<Object> steps = new ArrayList<>();
+
+        if (expl != null) {
+            reportHtml = serializeInner(expl);
+            Document hdoc = (Document) expl.getOwnerDocument();
+            // Schritt-Uebersicht + Detailtabelle finden
+            List<Element> tables = new ArrayList<>();
+            collectTables(expl, tables);
+            for (Element tbl : tables) {
+                if (!"tbl-errors".equals(tbl.getAttribute("class"))) continue;
+                List<Element> trs = all(tbl, "tr");
+                if (trs.isEmpty()) continue;
+                Element firstTr = trs.get(0);
+                List<Element> ths = all(firstTr, "th");
+                List<String> heads = new ArrayList<>();
+                for (Element th : ths) heads.add(th.getTextContent().trim());
+                boolean isSummary = heads.size() == 4 && "Prüfschritt".equals(heads.get(0));
+                if (isSummary && steps.isEmpty()) {
+                    for (Element tr : trs) {
+                        List<Element> tds = children(tr, "td");
+                        if (tds.size() < 4) continue;
+                        Map<String, Object> st = new LinkedHashMap<>();
+                        String nm = tds.get(0).getTextContent().trim();
+                        st.put("name", nm.replaceAll("\\s*\\([^)]*\\)$", ""));
+                        st.put("id", nm.replaceAll("^.*\\(", "").replaceAll("\\).*$", ""));
+                        st.put("error", num(tds.get(1).getTextContent()));
+                        st.put("warning", num(tds.get(2).getTextContent()));
+                        st.put("information", num(tds.get(3).getTextContent()));
+                        steps.add(st);
+                    }
+                } else if (!isSummary) {
+                    // Detailtabelle: Gruppen aus 2 Zeilen
+                    Map<String, Object> cur = null;
+                    for (Element tr : trs) {
+                        List<Element> tds = children(tr, "td");
+                        String cls = tr.getAttribute("class");
+                        if (tds.size() >= 4) {
+                            cur = new LinkedHashMap<>();
+                            String sev = "error".equals(cls) ? "error" : "warning".equals(cls) ? "warning" : "information";
+                            cur.put("severity", sev);
+                            cur.put("pos", tds.get(0).getTextContent().trim());
+                            cur.put("code", tds.get(1).getTextContent().trim());
+                            cur.put("level", tds.get(2).getTextContent().trim());
+                            cur.put("text", tds.get(3).getTextContent().trim());
+                            messages.add(cur);
+                            summary.merge(sev, 1, Integer::sum);
+                        } else if (tds.size() == 1 && cur != null) {
+                            String t = tds.get(0).getTextContent().trim();
+                            String prefix = "Pfad: ";
+                            if (t.startsWith(prefix)) t = t.substring(prefix.length());
+                            cur.put("path", t);
+                        }
+                    }
+                }
+            }
+        }
+        v.put("messages", messages);
+        v.put("summary", summary);
+        v.put("steps", steps);
+        v.put("reportHtml", reportHtml);
+    }
+
+    static void collectTables(Element el, List<Element> out) {
+        for (Element c : children(el, null)) {
+            if ("table".equals(c.getLocalName())) out.add(c);
+            collectTables(c, out);
+        }
+    }
+
+    /* ------------------------------- Modell ----------------------------- */
+
+    static Map<String, Object> model(Element inv, List<Att> attSink, Document srcDoc) {
+        Map<String, Object> m = new LinkedHashMap<>();
+
+        Map<String, Object> h = new LinkedHashMap<>();
+        h.put("number", txt(inv, "Invoice_number"));
+        h.put("issueDate", txt(inv, "Invoice_issue_date"));
+        h.put("typeCode", txt(inv, "Invoice_type_code"));
+        h.put("currency", txt(inv, "Invoice_currency_code"));
+        h.put("buyerReference", txt(inv, "Buyer_reference"));
+        h.put("paymentTerms", txt(inv, "Payment_terms"));
+        h.put("dueDate", txt(inv, "Payment_due_date"));
+        h.put("deliveryDate", txt(inv, "Actual_delivery_date"));
+        h.put("orderRef", txt(inv, "Purchase_order_reference"));
+        h.put("contractRef", txt(inv, "Contract_reference"));
+        h.put("projectRef", txt(inv, "Project_reference"));
+        h.put("buyerAccountingRef", txt(inv, "Buyer_accounting_reference"));
+        Element pc = first(inv, "PROCESS_CONTROL");
+        if (pc != null) {
+            h.put("processType", txt(pc, "Business_process_type"));
+            h.put("specId", txt(pc, "Specification_identifier"));
+        }
+        Element ip = first(inv, "INVOICING_PERIOD");
+        if (ip != null) {
+            h.put("periodStart", txt(ip, "Invoicing_period_start_date"));
+            h.put("periodEnd", txt(ip, "Invoicing_period_end_date"));
+        }
+        List<Object> notes = new ArrayList<>();
+        for (Element n : kids(inv, "INVOICE_NOTE")) {
+            Map<String, Object> note = new LinkedHashMap<>();
+            note.put("subject", txt(n, "Invoice_note_subject_code"));
+            note.put("text", txt(n, "Invoice_note"));
+            if (note.get("text") != null) notes.add(note);
+        }
+        h.put("notes", notes);
+        m.put("header", h);
+
+        m.put("seller", party(first(inv, "SELLER"), "Seller"));
+        m.put("buyer", party(first(inv, "BUYER"), "Buyer"));
+        m.put("payee", party(first(inv, "PAYEE"), "Payee"));
+        Map<String, Object> dt = new LinkedHashMap<>();
+        Element dil = first(inv, "DELIVERY_INFORMATION");
+        if (dil != null) {
+            dt.put("name", txt(dil, "Deliver_to_party_name"));
+            dt.put("date", txt(dil, "Actual_delivery_date"));
+            Element a = first(dil, "DELIVER_TO_ADDRESS");
+            if (a != null) dt.put("address", address(a, "Deliver_to"));
+        } else {
+            Element a = first(inv, "DELIVER_TO_ADDRESS");
+            if (a != null) dt.put("address", address(a, "Deliver_to"));
+        }
+        if (!dt.isEmpty()) m.put("delivery", dt);
+
+        // Zahlung
+        Map<String, Object> pay = new LinkedHashMap<>();
+        Element pi = first(inv, "PAYMENT_INSTRUCTIONS");
+        if (pi != null) {
+            pay.put("meansCode", txt(pi, "Payment_means_type_code"));
+            pay.put("meansText", txt(pi, "Payment_means_text"));
+            pay.put("dueDate", txt(inv, "Payment_due_date"));
+            if (pay.get("dueDate") == null) pay.put("dueDate", txt(pi, "Payment_due_date"));
+            pay.put("reference", txt(pi, "Payment_reference"));
+            pay.put("remittance", txt(pi, "Remittance_information"));
+            Element ct = first(pi, "CREDIT_TRANSFER");
+            if (ct != null) {
+                pay.put("account", txt(ct, "Payment_account_identifier"));
+                pay.put("accountName", txt(ct, "Payment_account_name"));
+                pay.put("bic", txt(ct, "Payment_service_provider_identifier"));
+            }
+            Element dd = first(pi, "DIRECT_DEBIT");
+            if (dd != null) {
+                pay.put("mandateRef", txt(dd, "Mandate_reference_identifier"));
+                pay.put("debitedAccount", txt(dd, "Debited_account_identifier"));
+                pay.put("bankCreditorId", txt(dd, "Bank_assigned_creditor_identifier"));
+            }
+        }
+        if (!pay.isEmpty()) m.put("payment", pay);
+
+        // Dokument-Rabatte/Zuschlaege
+        m.put("docAllowances", adjustments(inv, "DOCUMENT_LEVEL_ALLOWANCES", "Document_level_allowance_"));
+        m.put("docCharges", adjustments(inv, "DOCUMENT_LEVEL_CHARGES", "Document_level_charge_"));
+
+        // Summen
+        Map<String, Object> t = new LinkedHashMap<>();
+        Element tot = first(inv, "DOCUMENT_TOTALS");
+        if (tot != null) {
+            Map<String, String> map = new LinkedHashMap<>();
+            map.put("lineNet", "Sum_of_Invoice_line_net_amount");
+            map.put("allowances", "Sum_of_allowances_on_document_level");
+            map.put("charges", "Sum_of_charges_on_document_level");
+            map.put("taxBasis", "Invoice_total_amount_without_VAT");
+            map.put("taxTotal", "Invoice_total_VAT_amount");
+            map.put("grandTotal", "Invoice_total_amount_with_VAT");
+            map.put("prepaid", "Paid_amount");
+            map.put("rounding", "Rounding_amount");
+            map.put("due", "Amount_due_for_payment");
+            for (var e : map.entrySet()) t.put(e.getKey(), txt(tot, e.getValue()));
+        }
+        m.put("totals", t);
+
+        // MwSt-Aufstellung
+        List<Object> vat = new ArrayList<>();
+        for (Element b : kids(inv, "VAT_BREAKDOWN")) {
+            Map<String, Object> v2 = new LinkedHashMap<>();
+            v2.put("category", txt(b, "VAT_category_code"));
+            v2.put("basis", txt(b, "VAT_category_taxable_amount"));
+            v2.put("amount", txt(b, "VAT_category_tax_amount"));
+            v2.put("rate", txt(b, "VAT_category_rate"));
+            v2.put("exemptionReason", txt(b, "VAT_exemption_reason_text"));
+            vat.add(v2);
+        }
+        m.put("vat", vat);
+
+        // Positionen
+        List<Object> lines = new ArrayList<>();
+        for (Element l : kids(inv, "INVOICE_LINE")) lines.add(line(l));
+
+        // Unterpositionen: Das semantische Modell kennt sie nicht (KoSIT-Mapper ignoriert
+        // IncludedSubordinateTradeLineItem), daher direkt aus dem Quelldokument lesen.
+        Map<String, Element> srcById = new LinkedHashMap<>();
+        if (srcDoc != null) {
+            for (Element e : all(srcDoc.getDocumentElement(), "IncludedSupplyChainTradeLineItem")) {
+                Element doc = first(e, "AssociatedDocumentLineDocument");
+                String id = doc == null ? null : txt(doc, "LineID");
+                if (id != null) srcById.put(id.trim(), e);
+            }
+        }
+        int subCount = 0;
+        for (Object o : lines) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> lm = (Map<String, Object>) o;
+            Object lid = lm.get("id");
+            Element srcLine = lid == null ? null : srcById.get(String.valueOf(lid).trim());
+            if (srcLine == null) continue;
+            List<Object> subs = new ArrayList<>();
+            for (Element s : kids(srcLine, "IncludedSubordinateTradeLineItem")) {
+                Map<String, Object> sub = new LinkedHashMap<>();
+                sub.put("id", txt(s, "ID"));
+                Element prod = first(s, "SpecifiedReferencedProduct");
+                if (prod == null) prod = first(s, "ApplicableTradeProduct");
+                if (prod != null) {
+                    sub.put("name", txt(prod, "Name"));
+                    sub.put("description", txt(prod, "Description"));
+                    sub.put("sellerId", txt(prod, "SellerAssignedID"));
+                }
+                Element del = first(s, "SpecifiedSubordinateLineTradeDelivery");
+                if (del != null) sub.put("qty", txt(del, "ProductUnitQuantity"));
+                Element agr = first(s, "SpecifiedSubordinateLineTradeAgreement");
+                if (agr != null) {
+                    Element pr = first(agr, "NetPriceProductTradePrice");
+                    if (pr != null) sub.put("netPrice", txt(pr, "ChargeAmount"));
+                }
+                sub.values().removeIf(Objects::isNull);
+                if (!sub.isEmpty()) { subs.add(sub); subCount++; }
+            }
+            if (!subs.isEmpty()) lm.put("subLines", subs);
+        }
+        m.put("subLineCount", subCount);
+        m.put("lines", lines);
+
+        // Anlagen / Zusatzdokumente (BG-24)
+        List<Object> atts = new ArrayList<>();
+        for (Element g : kids(inv, "ADDITIONAL_SUPPORTING_DOCUMENTS")) {
+            Map<String, Object> a = new LinkedHashMap<>();
+            a.put("reference", txt(g, "Supporting_document_reference"));
+            a.put("description", txt(g, "Supporting_document_description"));
+            String external = txt(g, "External_document_location");
+            Element ad = first(g, "Attached_document");
+            if (ad != null) {
+                String b64 = ad.getTextContent() == null ? "" : ad.getTextContent().trim();
+                byte[] data = null;
+                if (!b64.isEmpty()) {
+                    try { data = java.util.Base64.getMimeDecoder().decode(b64); } catch (Exception ignored) {}
+                }
+                if (data != null && data.length > 0) {
+                    String mime = ad.getAttribute("mime_code");
+                    String fn = ad.getAttribute("filename");
+                    a.put("index", attSink.size());
+                    a.put("filename", fn == null || fn.isBlank() ? "anhang-" + attSink.size() : fn);
+                    a.put("mime", mime);
+                    // gleiche Regel wie /api/attachment: anzeigen oder nur herunterladen
+                    a.put("inline", INLINE_ATTACHMENT_TYPES.contains(normalizeMime(mime)));
+                    a.put("sizeBytes", data.length);
+                    attSink.add(new Att(data, mime, fn));
+                }
+            }
+            if (external != null) a.put("external", external);
+            a.values().removeIf(Objects::isNull);
+            if (!a.isEmpty()) atts.add(a);
+        }
+        m.put("attachments", atts);
+        return m;
+    }
+
+    static Map<String, Object> party(Element p, String prefix) {
+        Map<String, Object> o = new LinkedHashMap<>();
+        if (p == null) return o;
+        o.put("name", txt(p, prefix + "_name"));
+        o.put("tradingName", txt(p, prefix + "_trading_name"));
+        o.put("identifier", txt(p, prefix + "_identifier"));
+        o.put("legalId", txt(p, prefix + "_legal_registration_identifier"));
+        o.put("vatId", txt(p, prefix + "_VAT_identifier"));
+        o.put("taxId", txt(p, prefix + "_tax_registration_identifier"));
+        o.put("legalInfo", txt(p, prefix + "_additional_legal_information"));
+        o.put("electronicAddress", txt(p, prefix + "_electronic_address"));
+        o.put("address", address(p, prefix));
+        Element ct = first(p, prefix.toUpperCase() + "_CONTACT");
+        if (ct == null) ct = first(p, "SELLER_CONTACT");
+        if (ct == null) ct = first(p, "BUYER_CONTACT");
+        if (ct != null) {
+            Map<String, Object> c = new LinkedHashMap<>();
+            c.put("point", txt(ct, prefix + "_contact_point"));
+            c.put("phone", txt(ct, prefix + "_contact_telephone_number"));
+            c.put("email", txt(ct, prefix + "_contact_email_address"));
+            if (c.get("point") != null || c.get("phone") != null || c.get("email") != null) o.put("contact", c);
+        }
+        return o;
+    }
+
+    static Map<String, Object> address(Element p, String prefix) {
+        String pre = prefix + "_";
+        Map<String, Object> a = new LinkedHashMap<>();
+        a.put("line1", txt(p, pre + "address_line_1"));
+        a.put("line2", txt(p, pre + "address_line_2"));
+        a.put("line3", txt(p, pre + "address_line_3"));
+        a.put("postCode", txt(p, pre + "post_code"));
+        a.put("city", txt(p, pre + "city"));
+        a.put("country", txt(p, pre + "country_code"));
+        a.values().removeIf(Objects::isNull);
+        return a;
+    }
+
+    static List<Object> adjustments(Element inv, String container, String prefix) {
+        List<Object> out = new ArrayList<>();
+        for (Element c : kids(inv, container)) {
+            Map<String, Object> o = new LinkedHashMap<>();
+            o.put("reason", txt(c, prefix + "reason"));
+            o.put("reasonCode", txt(c, prefix + "reason_code"));
+            o.put("amount", txt(c, prefix + "amount"));
+            o.put("baseAmount", txt(c, prefix + "base_amount"));
+            o.put("percentage", txt(c, prefix + "percentage"));
+            o.put("vatCategory", txt(c, prefix + "VAT_category_code"));
+            o.put("vatRate", txt(c, prefix + "VAT_rate"));
+            out.add(o);
+        }
+        return out;
+    }
+
+    static Map<String, Object> line(Element l) {
+        Map<String, Object> o = new LinkedHashMap<>();
+        o.put("id", txt(l, "Invoice_line_identifier"));
+        o.put("objectId", txt(l, "Invoice_line_object_identifier"));
+        o.put("note", txt(l, "Invoice_line_note"));
+        o.put("qty", txt(l, "Invoiced_quantity"));
+        o.put("unit", txt(l, "Invoiced_quantity_unit_of_measure_code"));
+        o.put("netAmount", txt(l, "Invoice_line_net_amount"));
+        o.put("buyerAccountingRef", txt(l, "Invoice_line_Buyer_accounting_reference"));
+
+        Element pr = first(l, "PRICE_DETAILS");
+        if (pr != null) {
+            Map<String, Object> p = new LinkedHashMap<>();
+            p.put("netPrice", txt(pr, "Item_net_price"));
+            p.put("grossPrice", txt(pr, "Item_gross_price"));
+            p.put("discount", txt(pr, "Item_price_discount"));
+            p.put("baseQty", txt(pr, "Item_price_base_quantity"));
+            p.put("baseUnit", txt(pr, "Item_price_base_quantity_unit_of_measure"));
+            o.put("price", p);
+        }
+        Element vi = first(l, "LINE_VAT_INFORMATION");
+        if (vi != null) {
+            o.put("vatCategory", txt(vi, "Invoiced_item_VAT_category_code"));
+            o.put("vatRate", txt(vi, "Invoiced_item_VAT_rate"));
+        }
+        Element it = first(l, "ITEM_INFORMATION");
+        if (it != null) {
+            Map<String, Object> i = new LinkedHashMap<>();
+            i.put("name", txt(it, "Item_name"));
+            i.put("description", txt(it, "Item_description"));
+            i.put("sellerId", txt(it, "Item_Sellers_identifier"));
+            i.put("buyerId", txt(it, "Item_Buyers_identifier"));
+            i.put("standardId", txt(it, "Item_standard_identifier"));
+            i.put("classificationId", txt(it, "Item_classification_identifier"));
+            i.put("origin", txt(it, "Item_country_of_origin"));
+            o.put("item", i);
+        }
+        o.put("allowances", adjustments(l, "INVOICE_LINE_ALLOWANCES", "Invoice_line_allowance_"));
+        o.put("charges", adjustments(l, "INVOICE_LINE_CHARGES", "Invoice_line_charge_"));
+        o.keySet().removeIf(k -> o.get(k) == null);
+        return o;
+    }
+
+    /* ------------------------------ XML-Helfer -------------------------- */
+
+    static List<Element> kids(Element p, String name) {
+        List<Element> out = new ArrayList<>();
+        NodeList nl = p.getChildNodes();
+        for (int i = 0; i < nl.getLength(); i++) {
+            Node n = nl.item(i);
+            if (n instanceof Element e && (name == null || name.equals(e.getLocalName()))) out.add(e);
+        }
+        return out;
+    }
+
+    static List<Element> children(Element p, String name) { return kids(p, name); }
+
+    static Element first(Element p, String name) {
+        List<Element> k = kids(p, name);
+        return k.isEmpty() ? null : k.get(0);
+    }
+
+    static String txt(Element p, String name) {
+        if (p == null) return null;
+        Element e = first(p, name);
+        if (e == null) return null;
+        String v = e.getTextContent();
+        v = v == null ? null : v.trim();
+        return (v == null || v.isEmpty()) ? null : v;
+    }
+
+    static List<Element> all(Element p, String localName) {
+        List<Element> out = new ArrayList<>();
+        NodeList nl = p.getElementsByTagNameNS("*", localName);
+        for (int i = 0; i < nl.getLength(); i++) out.add((Element) nl.item(i));
+        return out;
+    }
+
+    static Document parseXml(byte[] data) throws Exception {
+        DocumentBuilderFactory f = DocumentBuilderFactory.newInstance();
+        f.setNamespaceAware(true);
+        f.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        f.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        f.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        f.setXIncludeAware(false);
+        f.setExpandEntityReferences(false);
+        return f.newDocumentBuilder().parse(new ByteArrayInputStream(data));
+    }
+
+    static String serializeInner(Element el) {
+        try {
+            TransformerFactory tf = TransformerFactory.newInstance();
+            tf.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true);
+            Transformer t = tf.newTransformer();
+            t.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "yes");
+            t.setOutputProperty(OutputKeys.METHOD, "xml");
+            t.setOutputProperty(OutputKeys.ENCODING, "UTF-8");
+            StringWriter sw = new StringWriter();
+            for (Node n : kids(el, null)) t.transform(new DOMSource(n), new StreamResult(sw));
+            return sw.toString();
+        } catch (Exception e) { return null; }
+    }
+
+    static int num(String s) {
+        try { return Integer.parseInt(s.trim()); } catch (Exception e) { return 0; }
+    }
+
+    static String tail(String s, int n) { return s.length() <= n ? s : "..." + s.substring(s.length() - n); }
+
+    static String shortTrace(String t) {
+        String[] lines = t.split("\\R");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(6, lines.length); i++) sb.append(lines[i]).append('\n');
+        return sb.toString();
+    }
+
+    /* -------------------------------- JSON ------------------------------ */
+
+    static Map<String, Object> err(String msg) { Map<String, Object> m = new LinkedHashMap<>(); m.put("ok", false); m.put("error", msg); return m; }
+
+    static String q(HttpExchange ex, String key) {
+        String qs = ex.getRequestURI().getRawQuery();
+        if (qs == null) return null;
+        for (String part : qs.split("&")) {
+            int i = part.indexOf('=');
+            if (i > 0 && part.substring(0, i).equals(key)) {
+                try { return java.net.URLDecoder.decode(part.substring(i + 1), StandardCharsets.UTF_8); } catch (Exception e) { return null; }
+            }
+        }
+        return null;
+    }
+
+    static List<Object> samples() {
+        List<Object> out = new ArrayList<>();
+        try (var s = Files.list(samplesDir)) {
+            s.filter(f -> {
+                String n = f.toString().toLowerCase(Locale.ROOT);
+                return n.endsWith(".xml") || n.endsWith(".pdf");
+            }).sorted().forEach(f -> {
+                Map<String, Object> m = new LinkedHashMap<>();
+                String fn = f.getFileName().toString();
+                m.put("id", fn);
+                try {
+                    byte[] bytes = Files.readAllBytes(f);
+                    boolean pdf = fn.toLowerCase(Locale.ROOT).endsWith(".pdf");
+                    byte[] xml = bytes;
+                    if (pdf) {
+                        Object[] att = extractPdfAttachment(bytes);
+                        if (att == null) { m.put("format", "PDF (ohne XML)"); m.put("title", fn); out.add(m); return; }
+                        xml = (byte[]) att[0];
+                        m.put("container", "PDF");
+                    } else {
+                        m.put("container", "XML");
+                    }
+                    Document d = parseXml(xml);
+                    String ns = d.getDocumentElement().getNamespaceURI();
+                    String fmt = "urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100".equals(ns) ? "CII"
+                            : ns != null && ns.contains("CreditNote") ? "UBL CreditNote" : "UBL Invoice";
+                    m.put("format", pdf ? "ZUGFeRD" : fmt);
+                    Element r = d.getDocumentElement();
+                    Element doc = first(r, "ExchangedDocument");
+                    if (doc != null) m.put("number", txt(doc, "ID"));
+                    else m.put("number", txt(r, "ID"));
+                } catch (Exception e) { m.put("format", "?"); }
+                m.put("title", fn.replaceAll("(?i)\\.(xml|pdf)$", ""));
+                out.add(m);
+            });
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    static String firstText(Element r) {
+        String[] cands = {"ID", "ExchangedDocument"};
+        for (Element id : all(r, "ID")) { String t = id.getTextContent().trim(); if (!t.isEmpty()) return t; }
+        return null;
+    }
+
+    static void sendJson(HttpExchange ex, int code, Object obj) throws IOException {
+        send(ex, code, "application/json; charset=utf-8", Json.write(obj).getBytes(StandardCharsets.UTF_8));
+    }
+
+    static void send(HttpExchange ex, int code, String ct, String body) throws IOException { send(ex, code, ct, body.getBytes(StandardCharsets.UTF_8)); }
+
+    static void send(HttpExchange ex, int code, String ct, byte[] body) throws IOException {
+        Headers h = ex.getResponseHeaders();
+        h.set("Content-Type", ct);
+        h.set("Cache-Control", "no-store");
+        h.set("X-Content-Type-Options", "nosniff");
+        h.set("X-Frame-Options", "DENY");          // nicht in fremde Seiten einbettbar (Clickjacking)
+        h.set("Referrer-Policy", "no-referrer");   // externe Links verraten die lokale Adresse nicht
+        ex.sendResponseHeaders(code, body.length);
+        try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+    }
+
+    static final class Json {
+        static String write(Object o) {
+            StringBuilder sb = new StringBuilder();
+            w(sb, o);
+            return sb.toString();
+        }
+        static void w(StringBuilder sb, Object o) {
+            if (o == null) { sb.append("null"); return; }
+            if (o instanceof String s) { esc(sb, s); return; }
+            if (o instanceof Number || o instanceof Boolean) { sb.append(o); return; }
+            if (o instanceof Map<?, ?> m) {
+                sb.append('{');
+                boolean first = true;
+                for (var e : m.entrySet()) {
+                    if (!first) sb.append(',');
+                    first = false;
+                    esc(sb, String.valueOf(e.getKey()));
+                    sb.append(':');
+                    w(sb, e.getValue());
+                }
+                sb.append('}');
+                return;
+            }
+            if (o instanceof Collection<?> c) {
+                sb.append('[');
+                boolean first = true;
+                for (Object v : c) { if (!first) sb.append(','); first = false; w(sb, v); }
+                sb.append(']');
+                return;
+            }
+            esc(sb, String.valueOf(o));
+        }
+        static void esc(StringBuilder sb, String s) {
+            sb.append('"');
+            for (char c : s.toCharArray()) {
+                switch (c) {
+                    case '"' -> sb.append("\\\"");
+                    case '\\' -> sb.append("\\\\");
+                    case '\n' -> sb.append("\\n");
+                    case '\r' -> sb.append("\\r");
+                    case '\t' -> sb.append("\\t");
+                    default -> {
+                        if (c < 0x20) sb.append(String.format("\\u%04x", (int) c)); else sb.append(c);
+                    }
+                }
+            }
+            sb.append('"');
+        }
+    }
+}
