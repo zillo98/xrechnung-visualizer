@@ -464,6 +464,7 @@
           <div class="val-detail">
             <div>${esc(m.text || "")}</div>
             ${m.path ? `<div class="val-path">Pfad: <code>${esc(m.path)}</code></div>` : ""}
+            ${ruleInfo(m)}
           </div>
         </div>`).join("")}
       </div>`;
@@ -475,6 +476,17 @@
         item.classList.toggle("open");
       });
     });
+  }
+
+  // Ergänzende deutsche Erklärung (rule-explanations.js); die Originalmeldung bleibt unverändert.
+  function ruleInfo(m) {
+    const info = window.RuleInfo && window.RuleInfo.explain(m.code, m.text);
+    if (!info) return "";
+    return `<div class="val-info">
+      <div class="val-info-head">ℹ Erklärung <span>(inoffiziell, vom Viewer ergänzt)</span></div>
+      ${info.detail ? `<p>${esc(info.detail)}</p>` : ""}
+      ${info.family ? `<p class="val-info-fam">${esc(info.family)}</p>` : ""}
+    </div>`;
   }
 
   function shortText(t) {

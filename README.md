@@ -22,6 +22,9 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
   dargestellt; das semantische Modell der KoSIT-Visualisierung enthält sie nicht, sie werden
   deshalb direkt aus dem Quelldokument gelesen (nicht EN-16931-konform, siehe unten)
 - **Prüfbericht-Liste** mit Regel-Codes (BR-…, CII-…, PEPPOL-…), Filter nach Schweregrad
+- **Erklärungen zu Prüfmeldungen**: Unter jeder Originalmeldung steht eine kurze deutsche
+  Erläuterung (`web/rule-explanations.js`). Sie ist **inoffiziell** und ersetzt die
+  Originalmeldung nicht; die verbindliche deutsche Fassung der EN 16931 ist die DIN EN 16931-1
 - **XML-Quelltext** mit Syntax-Highlighting
 
 ### Unterpositionen
