@@ -70,6 +70,14 @@ Bibliotheken. App und Java-Laufzeit werden lokal erzeugt:
    Das kompiliert die App und erzeugt `runtime\`, eine schlanke Java-Laufzeit (ca. 50 MB).
    Danach kann das JDK wieder gelöscht werden.
 
+   Die Startseite zeigt standardmäßig **keine** Beispielrechnungen. Zum Ausprobieren
+   `--mit-beispielen` anhängen, dann erscheinen die Dateien aus `samples\` als Schaltflächen:
+   ```
+   build.bat C:\Pfad\zum\jdk-21 --mit-beispielen
+   ```
+   Die Einstellung landet in `app\viewer.properties` (`samples=true|false`) und kann dort
+   auch ohne neues Bauen geändert werden; sie gilt beim nächsten Start.
+
 **Starten:** `start.bat` doppelklicken. Der Browser öffnet automatisch
 <http://127.0.0.1:8127>. Zum Beenden das Konsolenfenster schließen.
 
@@ -139,3 +147,4 @@ Die Modulliste für `jlink` steht in `build.bat`. Sie stammt aus
 - Eine Visualisierung ist **keine** gültige XRechnung — archivpflichtig bleibt
   die XML-Datei.
 - Anderer Port: `java -Dport=9000 …` (siehe `start.bat`).
+- Beispiele einmalig ein-/ausblenden: `java -Dsamples=true …` hat Vorrang vor `app\viewer.properties`.

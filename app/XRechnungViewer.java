@@ -37,6 +37,8 @@ public class XRechnungViewer {
     static final String NS_HTML = "http://www.w3.org/1999/xhtml";
 
     static Path home, xslDir, confDir, webDir, samplesDir;
+    /** Beispielrechnungen auf der Startseite anbieten (Standard aus; build.bat --mit-beispielen schaltet ein). */
+    static boolean showSamples = false;
     static Processor saxon;
     /** KoSIT-Validator, einmal geladen und im selben Prozess genutzt (thread-safe); null, wenn das Laden scheiterte. */
     static Check validator;
@@ -75,6 +77,7 @@ public class XRechnungViewer {
         confDir = home.resolve("vendor/config");
         webDir = home.resolve("web");
         samplesDir = home.resolve("samples");
+        showSamples = "true".equalsIgnoreCase(setting("samples", "false"));
 
         // KoSIT-Validator mit der XRechnung-Pruefkonfiguration laden (wie die CLI:
         // gehaerteter Saxon-Processor, Aufloesung nur innerhalb von vendor/config)
@@ -134,6 +137,7 @@ public class XRechnungViewer {
         switch (path) {
             case "/api/samples" -> sendJson(ex, 200, samples());
             case "/api/sample" -> {
+                if (!showSamples) { sendJson(ex, 404, err("Beispiele sind deaktiviert")); return; }
                 String id = q(ex, "id");
                 Path f = samplesDir.resolve(id == null ? "" : id).normalize();
                 if (!f.startsWith(samplesDir) || !Files.isRegularFile(f)) { sendJson(ex, 404, err("Sample nicht gefunden")); return; }
@@ -840,8 +844,27 @@ public class XRechnungViewer {
         return null;
     }
 
+    /**
+     * Einstellung lesen: Systemproperty (-Dname=...) vor app/viewer.properties (von build.bat
+     * geschrieben) vor Standardwert.
+     */
+    static String setting(String name, String def) {
+        String v = System.getProperty(name);
+        if (v != null) return v.trim();
+        Path f = home.resolve("app/viewer.properties");
+        if (Files.isRegularFile(f)) {
+            Properties p = new Properties();
+            try (Reader r = Files.newBufferedReader(f, StandardCharsets.UTF_8)) { p.load(r); }
+            catch (IOException e) { System.err.println("WARNUNG: " + f + " nicht lesbar: " + e); }
+            v = p.getProperty(name);
+            if (v != null) return v.trim();
+        }
+        return def;
+    }
+
     static List<Object> samples() {
         List<Object> out = new ArrayList<>();
+        if (!showSamples) return out;
         try (var s = Files.list(samplesDir)) {
             s.filter(f -> {
                 String n = f.toString().toLowerCase(Locale.ROOT);

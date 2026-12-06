@@ -1,6 +1,7 @@
 # Build-Ergebnisse (werden mit build.bat erzeugt)
 runtime/
 app/*.class
+app/viewer.properties
 tools/*.class
 
 # Laufzeitdaten und lokale Sicherungen

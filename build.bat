@@ -1,13 +1,26 @@
 @echo off
 rem XRechnung Viewer bauen: App kompilieren und schlanke Java-Laufzeit (runtime\) erzeugen.
-rem Aufruf:  build.bat C:\Pfad\zum\jdk-21   (oder ohne Argument, dann wird JAVA_HOME genutzt)
+rem Aufruf:  build.bat [C:\Pfad\zum\jdk-21] [--mit-beispielen]
+rem   ohne JDK-Pfad wird JAVA_HOME genutzt
+rem   --mit-beispielen  zeigt die Beispielrechnungen auf der Startseite an (Standard: ausgeblendet)
 setlocal
 cd /d "%~dp0"
 
+set "JDK="
+set "SAMPLES=false"
+:args
+if "%~1"=="" goto argsdone
+if /i "%~1"=="--ohne-beispiele" (set "SAMPLES=false" & goto nextarg)
+if /i "%~1"=="--mit-beispielen" (set "SAMPLES=true" & goto nextarg)
 set "JDK=%~1"
+:nextarg
+shift
+goto args
+:argsdone
+
 if "%JDK%"=="" set "JDK=%JAVA_HOME%"
 if "%JDK%"=="" (
-  echo Bitte den Pfad zu einem JDK 21 angeben: build.bat C:\Pfad\zum\jdk-21
+  echo Bitte den Pfad zu einem JDK 21 angeben: build.bat C:\Pfad\zum\jdk-21 [--mit-beispielen]
   echo Download z.B. von https://adoptium.net/ ^(Temurin 21, Windows x64, ZIP^)
   exit /b 1
 )
@@ -28,6 +41,8 @@ if errorlevel 1 (
   echo Kompilieren fehlgeschlagen.
   exit /b 1
 )
+> app\viewer.properties echo samples=%SAMPLES%
+if "%SAMPLES%"=="true" (echo       Beispielrechnungen: eingeblendet) else (echo       Beispielrechnungen: ausgeblendet)
 
 rem Modulliste: jdeps --print-module-deps plus reflektiv geladene Module und Zeichensaetze
 rem (java.xml, java.logging, java.management, jdk.charsets, jdk.unsupported).
