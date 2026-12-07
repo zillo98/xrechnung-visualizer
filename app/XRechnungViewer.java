@@ -272,6 +272,12 @@ public class XRechnungViewer {
      */
     static final java.util.regex.Pattern SCH_PATH = java.util.regex.Pattern.compile(
             "(?:/(?:@?(?:Q\\{[^{}'\"()]*\\})?[A-Za-z_][\\w.\\-]*(?:\\[\\d+\\])?|text\\(\\)(?:\\[\\d+\\])?))+");
+    /**
+     * Aeltere Schematron-Skelette (z. B. die Factur-X-Regeln) schreiben Schritte als
+     * *:Name[namespace-uri()='ns'][1]; das wird vor der Pruefung in die Form Q{ns}Name[1] gebracht.
+     */
+    static final java.util.regex.Pattern OLD_STEP = java.util.regex.Pattern.compile(
+            "\\*:([A-Za-z_][\\w.\\-]*)\\[namespace-uri\\(\\)='([^{}'\"()]*)'\\]");
 
     /**
      * Ergaenzt jede Pruefmeldung um die Zeile im Quelldokument ("line"), damit die Oberflaeche
@@ -294,6 +300,7 @@ public class XRechnungViewer {
                 m.put("column", Integer.parseInt(xm.group(2)));
                 continue;
             }
+            path = OLD_STEP.matcher(path).replaceAll("Q{$2}$1");
             if (!SCH_PATH.matcher(path).matches()) continue;
             try {
                 if (doc == null) {

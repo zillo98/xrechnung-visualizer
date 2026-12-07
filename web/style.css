@@ -313,7 +313,7 @@ footer {
 .val-path code { background: #f2f4f9; padding: 1px 5px; border-radius: 4px; }
 .status-file .btn { margin-left: 8px; }
 
-/* Profil-Hinweis, wenn kein Prüfszenario greift */
+/* Profil-Hinweis, wenn kein Prüfszenario greift (oder EXTENDED mit FeRD-Regeln geprüft wurde) */
 .profile-note {
   background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: var(--radius);
   padding: 12px 18px; margin: -8px 0 20px; font-size: 14px;
@@ -322,6 +322,9 @@ footer {
 .profile-note p { margin: 4px 0 0; }
 .profile-note .pn-id { font-size: 12.5px; color: var(--ink-soft); word-break: break-all; }
 .profile-note code { background: rgba(255,255,255,.6); padding: 1px 5px; border-radius: 4px; }
+/* Hinweis zum Regelwerk, wenn EXTENDED geprüft wurde */
+.profile-note.info { background: var(--info-bg); border-color: #c9d6f2; }
+.profile-note.info .pn-head { color: var(--info); }
 
 /* PDF-Container-Prüfung */
 .pdf-note { margin: 0 0 10px; font-size: 12.5px; color: var(--ink-soft); }

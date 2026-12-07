@@ -11,7 +11,9 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
 - **ZUGFeRD-/Factur-X-PDFs**: die eingebettete Rechnungs-XML wird aus dem PDF/A-3-Container
   gelesen und wie eine XML-Rechnung geprüft und dargestellt
 - **Validierung** mit dem KoSIT-Validator 1.6.3 gegen die offizielle
-  XRechnung-Prüfkonfiguration 3.0.2 (XML-Schema, EN 16931- und XRechnung-Schematron)
+  XRechnung-Prüfkonfiguration 3.0.2 (XML-Schema, EN 16931- und XRechnung-Schematron);
+  ZUGFeRD/Factur-X **EXTENDED** zusätzlich mit den offiziellen Regeln von FeRD/FNFE-MPE
+  (Factur-X 1.09.2 / ZUGFeRD 2.5, siehe [Grenzen bei ZUGFeRD](#grenzen-bei-zugferd))
 - **Übersicht**: Statusbanner, Kennzahlen, Parteien, Rechnungspositionen,
   MwSt-Aufstellung, Zahlungsangaben, Rabatte/Zuschläge, Verfahrensablauf
 - **Offizielle KoSIT-Darstellung** (HTML aus der `xrechnung-visualization`-Komponente)
@@ -30,7 +32,7 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
   öffnet den XML-Quelltext an dieser Stelle und markiert die Zeile. Bei Schematron-Meldungen
   wird der XPath-Pfad aus dem Bericht im Quelldokument aufgelöst, bei Schema-Meldungen die
   Zeile aus der Meldung übernommen
-- **Profil-Hinweis**: Greift kein Prüfszenario (z. B. ZUGFeRD BASIC/EXTENDED, Peppol BIS,
+- **Profil-Hinweis**: Greift kein Prüfszenario (z. B. ZUGFeRD BASIC/MINIMUM, Peppol BIS,
   XRechnung 2.x), meldet die App „nicht geprüft“ statt „konform“ und erklärt, welches Profil
   die Rechnung nennt und warum es nicht geprüft wurde
 - **XML-Quelltext** mit Syntax-Highlighting und Zeilennummern
@@ -55,8 +57,28 @@ Spezifikationskennungen (BT-24):
 |---|---|---|
 | EN 16931 / COMFORT | `urn:cen.eu:en16931:2017` | vollständig geprüft |
 | XRECHNUNG | `…xrechnung_3.0` | vollständig geprüft |
-| EXTENDED | `…#conformant#…:extended` | kein Szenario, Hinweis in der App |
+| EXTENDED | `…#conformant#urn:factur-x.eu:1p0:extended` oder `…#conformant#urn:zugferd.de:2p0:extended` | geprüft mit den FeRD-Regeln (siehe unten) |
 | BASIC / BASIC WL / MINIMUM | `…#compliant#…:basic` usw. | kein Szenario, Hinweis in der App |
+
+**EXTENDED**: Die KoSIT-Konfiguration hat dafür kein Szenario. Die App ergänzt deshalb in
+`vendor/config/scenarios.xml` ein eigenes Szenario „ZUGFeRD/Factur-X EXTENDED (CII)“ (am Ende
+der Datei, als Ergänzung markiert). Es nutzt das XML-Schema und die kompilierten
+Schematron-Regeln für EXTENDED aus dem offiziellen Factur-X-1.09.2-/ZUGFeRD-2.5-Paket von
+FeRD/FNFE-MPE. Die Dateien liegen unter `vendor/config/resources/facturx/1.09.2/` und stammen aus
+dem [Mustang-Projekt](https://github.com/ZUGFeRD/mustangproject), Commit
+`6a00f117844ba1ac81b2d22921f677e96503a8f8`:
+`validator/src/main/resources/schema/ZF_250/EXTENDED/` und `…/xslt/ZF_250/FACTUR-X_EXTENDED*`.
+
+- Die Prüfung läuft wie alle anderen über den KoSIT-Validator: Bericht, Meldungsliste,
+  Zeilensprung und Download funktionieren gleich.
+- Die Regeln gelten für ZUGFeRD 2.5. Ist eine Rechnung nach einer älteren Version erstellt,
+  können einzelne Meldungen auf inzwischen geänderte Regeln zurückgehen.
+- Bei einem Update der KoSIT-Prüfkonfiguration muss der Szenario-Block wieder in die neue
+  `scenarios.xml` eingefügt werden.
+
+`samples/beispielrechnung-zugferd-extended.pdf` ist ein gültiges EXTENDED-PDF,
+`samples/fehlerfall-extended-cii.xml` eine EXTENDED-Rechnung mit falscher Währung und
+falschem Gesamtbetrag.
 
 **PDF-Container**: Für PDFs prüft die App zusätzlich selbst (mit PDFBox, ohne weitere
 Bibliothek) die wichtigsten PDF/A-3- und Factur-X-Anforderungen:
@@ -76,7 +98,9 @@ PDF/A-Prüfung wäre veraPDF nötig.
 
 `samples/beispielrechnung-zugferd.pdf` ist ein PDF/A-3b, das alle Punkte erfüllt.
 `samples/fehlerfall-zugferd-ohne-pdfa.pdf` ist ein einfaches PDF mit Anhang. Beide erzeugt
-`tools/MakeZugferd.java` (mit `--ohne-pdfa` für den Fehlerfall):
+`tools/MakeZugferd.java` (mit `--ohne-pdfa` für den Fehlerfall). Das EXTENDED-Beispiel entsteht
+genauso aus einer Kopie von `beispielrechnung-cii.xml`, deren Kennung (BT-24) auf
+`urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended` geändert ist:
 
 ```
 java -cp lib\pdfbox-app-3.0.8.jar tools\MakeZugferd.java samples\beispielrechnung-cii.xml samples\beispielrechnung-zugferd.pdf
@@ -125,6 +149,7 @@ xrechnung-visualizer/
 ├─ vendor/                    offizielle KoSIT-Komponenten (Apache-2.0)
 │  ├─ validator/              validator-1.6.3-standalone.jar
 │  ├─ config/                 XRechnung-Prüfkonfiguration 3.0.2 (Release 2026-08-31)
+│  │  └─ resources/facturx/   ergänzt: Factur-X 1.09.2 EXTENDED (Schema + Schematron, FeRD)
 │  └─ visualization/          xrechnung-visualization v2026-12-03 (XSLT 2.0)
 ├─ lib/                       PDFBox 3.0.8 (PDF-Anhänge)
 └─ runtime/                   schlanke Java-21-Laufzeit (von build.bat erzeugt, nicht im Repository)
@@ -163,6 +188,7 @@ Die Modulliste für `jlink` steht in `build.bat`. Sie stammt aus
 | KoSIT Validator | 1.6.3 | github.com/itplr-kosit/validator | Apache-2.0 |
 | XRechnung-Prüfkonfiguration | 3.0.2 (2026-08-31) | github.com/itplr-kosit/validator-configuration-xrechnung | Apache-2.0 |
 | XRechnung-Visualisierung | v2026-12-03 | projekte.kosit.org/xrechnung/xrechnung-visualization | Apache-2.0 |
+| Factur-X/ZUGFeRD EXTENDED (XSD + Schematron) | 1.09.2 / ZUGFeRD 2.5 (2026-08-04) | FeRD/FNFE-MPE, Dateien aus github.com/ZUGFeRD/mustangproject | keine Lizenzangabe in den Dateien (Mustang-Repository: Apache-2.0) |
 | Saxon-HE | 12.9 (im Validator-JAR) | saxonica.com | MPL 2.0 |
 | PDFBox | 3.0.8 | pdfbox.apache.org | Apache-2.0 |
 | Temurin JDK | 21.0.13.1 (per jlink reduziert) | adoptium.net | GPLv2 + Classpath Exception |

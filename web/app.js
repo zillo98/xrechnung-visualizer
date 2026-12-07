@@ -51,7 +51,8 @@
 
   // Erklärung, wenn kein Prüfszenario greift. Das Profil (header.profile) bestimmt der Server aus der
   // Spezifikationskennung (BT-24); die KoSIT-Prüfkonfiguration 3.0.2 hat Szenarien nur für
-  // XRechnung 3.0 (auch Extension und CVD) und reine EN 16931.
+  // XRechnung 3.0 (auch Extension und CVD) und reine EN 16931, dazu kommt das ergänzte Szenario
+  // für ZUGFeRD/Factur-X EXTENDED (offizielle FeRD-Regeln, Factur-X 1.09.2).
   const NO_SCENARIO = "Die eingebaute KoSIT-Prüfkonfiguration (XRechnung 3.0.2) enthält dafür kein Prüfszenario, "
     + "deshalb hat der Validator die Rechnung nicht gegen Regeln geprüft.";
   const NO_EINVOICE = "Es ist als Buchungshilfe gedacht; nach dem BMF-Schreiben vom 15.10.2024 gilt es in "
@@ -72,13 +73,23 @@
       + "Rechnung. " + NO_EINVOICE + NO_SCENARIO,
     BASIC: "BASIC ist eine Teilmenge der EN 16931 (Kennung „compliant“): Es kommen nur Elemente vor, die auch die "
       + "Norm kennt. " + NO_SCENARIO + FX_SCHEMATRON,
-    EXTENDED: "EXTENDED erweitert die EN 16931 um zusätzliche Elemente (Kennung „conformant“). " + NO_SCENARIO + FX_SCHEMATRON,
+    // EXTENDED ohne Szenario: Kennung enthält "extended", ist aber keine der beiden offiziellen
+    EXTENDED: "EXTENDED wird mit den offiziellen ZUGFeRD-/Factur-X-Regeln geprüft, aber nur bei einer der "
+      + "Kennungen urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended oder "
+      + "urn:cen.eu:en16931:2017#conformant#urn:zugferd.de:2p0:extended. Die Kennung dieser Rechnung weicht "
+      + "davon ab, deshalb wurde nicht geprüft.",
     PEPPOL: "Peppol BIS Billing ist eine eigene Spezifikation auf Basis der EN 16931. " + NO_SCENARIO
       + " Dafür gibt es eine eigene Prüfkonfiguration von OpenPeppol, die hier nicht enthalten ist.",
     NONE: "Die Rechnung enthält keine Spezifikationskennung (BT-24). Ohne sie kann der Validator kein Prüfszenario auswählen.",
     UNKNOWN: "Die Spezifikationskennung (BT-24) ist unbekannt. " + NO_SCENARIO
-      + " Geprüft werden nur XRechnung 3.0 (auch Extension und CVD) und reine EN-16931-Rechnungen.",
+      + " Geprüft werden nur XRechnung 3.0 (auch Extension und CVD), reine EN-16931-Rechnungen und "
+      + "ZUGFeRD/Factur-X EXTENDED.",
   };
+  // Hinweis, wenn EXTENDED geprüft wurde: Regelwerk stammt nicht von der KoSIT
+  const EXTENDED_CHECKED = "Geprüft mit den offiziellen Regeln für das ZUGFeRD-/Factur-X-Profil EXTENDED "
+    + "(Factur-X 1.09.2 / ZUGFeRD 2.5, Schema und Schematron von FeRD/FNFE-MPE). Sie sind nicht Teil der "
+    + "KoSIT-Prüfkonfiguration. Wurde die Rechnung nach einer älteren ZUGFeRD-Version erstellt, können "
+    + "einzelne Meldungen auf inzwischen geänderte Regeln zurückgehen.";
 
   /* ------------------------------ Helpers ------------------------------ */
 
@@ -240,12 +251,15 @@
   }
 
   // Ohne passendes Szenario prüft der Validator nichts: erklären, welches Profil vorliegt und warum.
+  // Bei EXTENDED mit Szenario: darauf hinweisen, dass die Regeln von FeRD stammen, nicht von der KoSIT.
   function renderProfileNote(m, v) {
-    if (v.scenario || v.error) { el.profileNote.hidden = true; return; }
     const h = m.header || {};
+    const extChecked = v.scenario && h.profile === "EXTENDED";
+    if ((v.scenario && !extChecked) || v.error) { el.profileNote.hidden = true; return; }
     el.profileNote.hidden = false;
+    el.profileNote.classList.toggle("info", !!extChecked);
     el.profileNote.innerHTML = `<div class="pn-head">Erkanntes Profil: ${esc(h.profileName)}</div>
-      <p>${esc(PROFILE_TEXT[h.profile] || NO_SCENARIO)}</p>
+      <p>${esc(extChecked ? EXTENDED_CHECKED : PROFILE_TEXT[h.profile] || NO_SCENARIO)}</p>
       ${m.header?.specId ? `<p class="pn-id">Spezifikationskennung (BT-24): <code>${esc(m.header.specId)}</code></p>` : ""}`;
   }
 
@@ -306,6 +320,8 @@
     });
   }
 
+  const CONFORM_TITLE = { XRECHNUNG: "Konform zur XRechnung 3.0.2", EXTENDED: "Konform zu ZUGFeRD/Factur-X EXTENDED" };
+
   function renderStatus(m, v, res) {
     const s = v.summary || {};
     const errs = s.error || 0, warns = s.warning || 0, infos = s.information || 0;
@@ -314,7 +330,7 @@
     // Kein Szenario: der Validator hat nichts geprüft (und empfiehlt Zurückweisen) – nicht "konform" melden
     else if (!v.scenario) { cls = "warn"; icon = "?"; title = "Nicht geprüft – kein Prüfszenario für dieses Profil"; }
     // Bei reiner EN 16931 (Szenario "EN16931 (CII)" usw.) laufen die XRechnung-Regeln nicht mit
-    else if (errs === 0) { cls = "ok"; icon = "✓"; title = m.header?.profile === "XRECHNUNG" ? "Konform zur XRechnung 3.0.2" : "Konform zur EN 16931"; }
+    else if (errs === 0) { cls = "ok"; icon = "✓"; title = CONFORM_TITLE[m.header?.profile] || "Konform zur EN 16931"; }
     else { cls = "err"; icon = "✕"; title = "Nicht konform – Dokument zurückweisen"; }
 
     const parts = [];

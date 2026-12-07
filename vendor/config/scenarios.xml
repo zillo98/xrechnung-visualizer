@@ -693,6 +693,49 @@
     <acceptMatch>/rep:report/rep:assessment[1]/rep:accept[1]</acceptMatch>
   </scenario>
 
+  <!-- ===================================================================
+       ERGAENZUNG XRechnung Viewer (nicht Teil der KoSIT-Konfiguration):
+       ZUGFeRD/Factur-X EXTENDED mit den offiziellen Regeln von FeRD/FNFE-MPE
+       (Factur-X 1.09.2 / ZUGFeRD 2.5). Bei einem Update der KoSIT-
+       Pruefkonfiguration muss dieser Block wieder eingefuegt werden.
+       =================================================================== -->
+  <scenario>
+    <name>ZUGFeRD/Factur-X EXTENDED (CII)</name>
+    <description>
+      <p>Validates CII invoices in the ZUGFeRD/Factur-X profile EXTENDED.</p>
+      <p>Uses the official Factur-X 1.09.2 (ZUGFeRD 2.5) EXTENDED XML Schema and
+                compiled Schematron rules of FeRD/FNFE-MPE, taken from the Mustang project
+                (https://github.com/ZUGFeRD/mustangproject, commit 6a00f117844ba1ac81b2d22921f677e96503a8f8,
+                validator/src/main/resources/schema/ZF_250/EXTENDED and xslt/ZF_250).</p>
+    </description>
+    <namespace prefix="rsm"
+      >urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100</namespace>
+    <namespace prefix="ram"
+      >urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100</namespace>
+    <namespace prefix="rep">http://www.xoev.de/de/validator/varl/1</namespace>
+
+    <match>exists(/rsm:CrossIndustryInvoice[normalize-space(rsm:ExchangedDocumentContext/ram:GuidelineSpecifiedDocumentContextParameter/ram:ID) = ('urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended', 'urn:cen.eu:en16931:2017#conformant#urn:zugferd.de:2p0:extended')])</match>
+    <validateWithXmlSchema>
+      <resource>
+        <name>XML Schema for Factur-X 1.09.2 EXTENDED</name>
+        <location>resources/facturx/1.09.2/xsd/FACTUR-X_EXTENDED.xsd</location>
+      </resource>
+    </validateWithXmlSchema>
+    <validateWithSchematron>
+      <resource>
+        <name>Schematron rules for Factur-X 1.09.2 EXTENDED</name>
+        <location>resources/facturx/1.09.2/xsl/FACTUR-X_EXTENDED.xslt</location>
+      </resource>
+    </validateWithSchematron>
+    <createReport>
+      <resource>
+        <name>Validation report for Factur-X EXTENDED</name>
+        <location>resources/xrechnung-report.xsl</location>
+      </resource>
+    </createReport>
+    <acceptMatch>/rep:report/rep:assessment[1]/rep:accept[1]</acceptMatch>
+  </scenario>
+
   <!-- In case none of the above scenarios matched/were applied -->
   <noScenarioReport>
     <resource>
