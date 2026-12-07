@@ -51,13 +51,24 @@
 
   // Erklärung, wenn kein Prüfszenario greift. Das Profil (header.profile) bestimmt der Server aus der
   // Spezifikationskennung (BT-24); die KoSIT-Prüfkonfiguration 3.0.2 hat Szenarien nur für
-  // XRechnung 3.0 (auch Extension und CVD) und reine EN 16931, dazu kommt das ergänzte Szenario
-  // für ZUGFeRD/Factur-X EXTENDED (offizielle FeRD-Regeln, Factur-X 1.09.2).
+  // XRechnung 3.0 (auch Extension und CVD) und reine EN 16931, dazu kommen die ergänzten Szenarien
+  // für ZUGFeRD/Factur-X EXTENDED und BASIC (offizielle FeRD-Regeln, Factur-X 1.09.2).
   const NO_SCENARIO = "Die eingebaute KoSIT-Prüfkonfiguration (XRechnung 3.0.2) enthält dafür kein Prüfszenario, "
     + "deshalb hat der Validator die Rechnung nicht gegen Regeln geprüft.";
   const NO_EINVOICE = "Es ist als Buchungshilfe gedacht; nach dem BMF-Schreiben vom 15.10.2024 gilt es in "
     + "Deutschland nicht als E-Rechnung. ";
-  const FX_SCHEMATRON = " Prüfen lässt sich das Profil mit den Schematron-Dateien aus dem ZUGFeRD-/Factur-X-Paket.";
+  // Profile mit ergänzten FeRD-Szenarien: Name und die beiden Kennungen, bei denen das Szenario greift
+  const FERD_PROFILES = { EXTENDED: ["EXTENDED", "conformant", "extended"], BASIC: ["BASIC", "compliant", "basic"] };
+  // Kennung enthält das Profil, ist aber keine der beiden offiziellen: Szenario greift nicht
+  const ferdNoMatch = ([name, rel, key]) => `${name} wird mit den offiziellen ZUGFeRD-/Factur-X-Regeln geprüft, `
+    + `aber nur bei einer der Kennungen urn:cen.eu:en16931:2017#${rel}#urn:factur-x.eu:1p0:${key} oder `
+    + `urn:cen.eu:en16931:2017#${rel}#urn:zugferd.de:2p0:${key}. Die Kennung dieser Rechnung weicht davon ab, `
+    + "deshalb wurde nicht geprüft.";
+  // Hinweis, wenn ein FeRD-Szenario geprüft hat: Regelwerk stammt nicht von der KoSIT
+  const ferdChecked = ([name]) => `Geprüft mit den offiziellen Regeln für das ZUGFeRD-/Factur-X-Profil ${name} `
+    + "(Factur-X 1.09.2 / ZUGFeRD 2.5, Schema und Schematron von FeRD/FNFE-MPE). Sie sind nicht Teil der "
+    + "KoSIT-Prüfkonfiguration. Wurde die Rechnung nach einer älteren ZUGFeRD-Version erstellt, können "
+    + "einzelne Meldungen auf inzwischen geänderte Regeln zurückgehen.";
   const PROFILE_TEXT = {
     // XRECHNUNG ohne Szenario: Kennung enthält "xrechnung_3.0", passt aber nicht exakt
     XRECHNUNG: "Die Spezifikationskennung (BT-24) sieht nach XRechnung 3.0 aus, stimmt aber nicht genau mit "
@@ -71,25 +82,15 @@
       + "einer Rechnung. " + NO_EINVOICE + NO_SCENARIO,
     BASICWL: "BASIC WL („without lines“) enthält keine Rechnungspositionen und nicht alle Pflichtangaben einer "
       + "Rechnung. " + NO_EINVOICE + NO_SCENARIO,
-    BASIC: "BASIC ist eine Teilmenge der EN 16931 (Kennung „compliant“): Es kommen nur Elemente vor, die auch die "
-      + "Norm kennt. " + NO_SCENARIO + FX_SCHEMATRON,
-    // EXTENDED ohne Szenario: Kennung enthält "extended", ist aber keine der beiden offiziellen
-    EXTENDED: "EXTENDED wird mit den offiziellen ZUGFeRD-/Factur-X-Regeln geprüft, aber nur bei einer der "
-      + "Kennungen urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended oder "
-      + "urn:cen.eu:en16931:2017#conformant#urn:zugferd.de:2p0:extended. Die Kennung dieser Rechnung weicht "
-      + "davon ab, deshalb wurde nicht geprüft.",
+    BASIC: ferdNoMatch(FERD_PROFILES.BASIC),
+    EXTENDED: ferdNoMatch(FERD_PROFILES.EXTENDED),
     PEPPOL: "Peppol BIS Billing ist eine eigene Spezifikation auf Basis der EN 16931. " + NO_SCENARIO
       + " Dafür gibt es eine eigene Prüfkonfiguration von OpenPeppol, die hier nicht enthalten ist.",
     NONE: "Die Rechnung enthält keine Spezifikationskennung (BT-24). Ohne sie kann der Validator kein Prüfszenario auswählen.",
     UNKNOWN: "Die Spezifikationskennung (BT-24) ist unbekannt. " + NO_SCENARIO
-      + " Geprüft werden nur XRechnung 3.0 (auch Extension und CVD), reine EN-16931-Rechnungen und "
-      + "ZUGFeRD/Factur-X EXTENDED.",
+      + " Geprüft werden nur XRechnung 3.0 (auch Extension und CVD), reine EN-16931-Rechnungen sowie "
+      + "ZUGFeRD/Factur-X EXTENDED und BASIC.",
   };
-  // Hinweis, wenn EXTENDED geprüft wurde: Regelwerk stammt nicht von der KoSIT
-  const EXTENDED_CHECKED = "Geprüft mit den offiziellen Regeln für das ZUGFeRD-/Factur-X-Profil EXTENDED "
-    + "(Factur-X 1.09.2 / ZUGFeRD 2.5, Schema und Schematron von FeRD/FNFE-MPE). Sie sind nicht Teil der "
-    + "KoSIT-Prüfkonfiguration. Wurde die Rechnung nach einer älteren ZUGFeRD-Version erstellt, können "
-    + "einzelne Meldungen auf inzwischen geänderte Regeln zurückgehen.";
 
   /* ------------------------------ Helpers ------------------------------ */
 
@@ -251,15 +252,15 @@
   }
 
   // Ohne passendes Szenario prüft der Validator nichts: erklären, welches Profil vorliegt und warum.
-  // Bei EXTENDED mit Szenario: darauf hinweisen, dass die Regeln von FeRD stammen, nicht von der KoSIT.
+  // Bei EXTENDED/BASIC mit Szenario: darauf hinweisen, dass die Regeln von FeRD stammen, nicht von der KoSIT.
   function renderProfileNote(m, v) {
     const h = m.header || {};
-    const extChecked = v.scenario && h.profile === "EXTENDED";
-    if ((v.scenario && !extChecked) || v.error) { el.profileNote.hidden = true; return; }
+    const ferd = v.scenario ? FERD_PROFILES[h.profile] : null;
+    if ((v.scenario && !ferd) || v.error) { el.profileNote.hidden = true; return; }
     el.profileNote.hidden = false;
-    el.profileNote.classList.toggle("info", !!extChecked);
+    el.profileNote.classList.toggle("info", !!ferd);
     el.profileNote.innerHTML = `<div class="pn-head">Erkanntes Profil: ${esc(h.profileName)}</div>
-      <p>${esc(extChecked ? EXTENDED_CHECKED : PROFILE_TEXT[h.profile] || NO_SCENARIO)}</p>
+      <p>${esc(ferd ? ferdChecked(ferd) : PROFILE_TEXT[h.profile] || NO_SCENARIO)}</p>
       ${m.header?.specId ? `<p class="pn-id">Spezifikationskennung (BT-24): <code>${esc(m.header.specId)}</code></p>` : ""}`;
   }
 
@@ -320,7 +321,8 @@
     });
   }
 
-  const CONFORM_TITLE = { XRECHNUNG: "Konform zur XRechnung 3.0.2", EXTENDED: "Konform zu ZUGFeRD/Factur-X EXTENDED" };
+  const CONFORM_TITLE = { XRECHNUNG: "Konform zur XRechnung 3.0.2", EXTENDED: "Konform zu ZUGFeRD/Factur-X EXTENDED",
+    BASIC: "Konform zu ZUGFeRD/Factur-X BASIC" };
 
   function renderStatus(m, v, res) {
     const s = v.summary || {};
