@@ -12,6 +12,7 @@
   --err-bg: #fdecea;
   --warn: #9a6700;
   --warn-bg: #fff4dc;
+  --warn-line: #ecd9a8;
   --info: #1b4d9e;
   --info-bg: #e8eefb;
   --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
@@ -85,7 +86,7 @@ main { max-width: 1400px; margin: 0 auto; padding: 24px 28px 60px; }
 .status.ok .status-title { color: var(--ok); }
 .status.err { background: var(--err-bg); border-color: #f2c4c0; }
 .status.err .status-title { color: var(--err); }
-.status.warn { background: var(--warn-bg); border-color: #ecd9a8; }
+.status.warn { background: var(--warn-bg); border-color: var(--warn-line); }
 .status.warn .status-title { color: var(--warn); }
 .status.neutral { background: var(--card); border-color: var(--line); }
 .status .status-file { margin-left: auto; color: var(--ink-soft); font-size: 13px; font-family: var(--mono); }
@@ -111,6 +112,7 @@ main { max-width: 1400px; margin: 0 auto; padding: 24px 28px 60px; }
   background: var(--accent-soft); color: var(--accent); font-size: 12px;
   border-radius: 99px; padding: 1px 9px; vertical-align: 1px;
 }
+.card h3 .count { text-transform: none; letter-spacing: 0; }
 
 /* Flow */
 .flow { display: flex; flex-direction: column; gap: 0; }
@@ -229,7 +231,7 @@ tr.sub-row .line-name { padding-left: 22px; }
 .sev-error .val-group-head { background: var(--err-bg); color: var(--err); }
 .sev-error .val-code { background: var(--err-bg); border-color: #f2c4c0; color: var(--err); }
 .sev-warning .val-group-head { background: var(--warn-bg); color: var(--warn); }
-.sev-warning .val-code { background: var(--warn-bg); border-color: #ecd9a8; color: var(--warn); }
+.sev-warning .val-code { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn); }
 .sev-info .val-group-head { background: var(--info-bg); color: var(--info); }
 .sev-info .val-code { background: var(--info-bg); border-color: #c9d7f2; color: var(--info); }
 .val-empty { padding: 26px; text-align: center; color: var(--ink-soft); }
@@ -237,7 +239,7 @@ tr.sub-row .line-name { padding-left: 22px; }
 /* Official iframe */
 .official-note {
   font-size: 13px; color: var(--ink-soft); background: var(--warn-bg);
-  border: 1px solid #ecd9a8; border-radius: 8px; padding: 9px 13px; margin-bottom: 10px;
+  border: 1px solid var(--warn-line); border-radius: 8px; padding: 9px 13px; margin-bottom: 10px;
 }
 #official-frame, #report-frame {
   width: 100%; height: 780px; border: 1px solid var(--line);
@@ -310,3 +312,45 @@ footer {
 .val-info .val-info-fam { font-size: 12.5px; color: var(--ink-soft); }
 .val-path code { background: #f2f4f9; padding: 1px 5px; border-radius: 4px; }
 .status-file .btn { margin-left: 8px; }
+
+/* Profil-Hinweis, wenn kein Prüfszenario greift */
+.profile-note {
+  background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: var(--radius);
+  padding: 12px 18px; margin: -8px 0 20px; font-size: 14px;
+}
+.profile-note .pn-head { font-weight: 700; color: var(--warn); margin-bottom: 4px; }
+.profile-note p { margin: 4px 0 0; }
+.profile-note .pn-id { font-size: 12.5px; color: var(--ink-soft); word-break: break-all; }
+.profile-note code { background: rgba(255,255,255,.6); padding: 1px 5px; border-radius: 4px; }
+
+/* PDF-Container-Prüfung */
+.pdf-note { margin: 0 0 10px; font-size: 12.5px; color: var(--ink-soft); }
+.pdf-checks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.pdf-checks li { display: flex; gap: 9px; align-items: flex-start; font-size: 13px; }
+.pc-icon {
+  flex: none; width: 20px; height: 20px; border-radius: 50%; font-size: 12px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center; margin-top: 1px;
+}
+.pc-ok .pc-icon, .count.ok { background: var(--ok-bg); color: var(--ok); }
+.pc-fail .pc-icon, .count.fail { background: var(--err-bg); color: var(--err); }
+.pc-warn .pc-icon, .count.warn { background: var(--warn-bg); color: var(--warn); }
+.pc-body { display: flex; flex-direction: column; min-width: 0; }
+.pc-label { font-weight: 600; }
+.pc-detail { color: var(--ink-soft); font-size: 12.5px; }
+
+/* Prüfbericht herunterladen */
+.val-toolbar .btn-report-dl { margin-left: auto; }
+.official-note .btn-report-dl { margin-left: 8px; }
+
+/* XML-Quelltext mit Zeilennummern */
+/* content-visibility: bei großen Dateien (z. B. Base64-Anlagen, >100 000 Zeilen) Zeilen
+   außerhalb des Sichtbereichs nicht layouten */
+.xml-view .xl { display: flex; border-radius: 3px; content-visibility: auto; contain-intrinsic-size: auto 19.4px; }
+.xml-view .ln {
+  flex: none; width: 4.5em; padding-right: 1em; text-align: right; color: #56627a;
+  user-select: none; -webkit-user-select: none;
+}
+.xml-view .lc { flex: 1; min-width: 0; }
+.xml-view .xl.hl { background: #3a3215; box-shadow: inset 3px 0 0 #f2c14e; }
+.xml-view .xl.hl .ln { color: #f2c14e; }
+.val-goto { margin-top: 9px; }

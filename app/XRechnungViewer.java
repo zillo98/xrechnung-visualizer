@@ -7,11 +7,21 @@ import de.kosit.validationtool.impl.DefaultCheck;
 import de.kosit.validationtool.impl.xml.ProcessorProvider;
 import net.sf.saxon.s9api.*;
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.*;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDDocumentCatalog;
 import org.apache.pdfbox.pdmodel.PDDocumentNameDictionary;
 import org.apache.pdfbox.pdmodel.PDEmbeddedFilesNameTreeNode;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDResources;
+import org.apache.pdfbox.pdmodel.common.PDMetadata;
 import org.apache.pdfbox.pdmodel.common.filespecification.PDComplexFileSpecification;
 import org.apache.pdfbox.pdmodel.common.filespecification.PDEmbeddedFile;
+import org.apache.pdfbox.pdmodel.font.PDFont;
+import org.apache.pdfbox.pdmodel.graphics.PDXObject;
+import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
+import org.apache.pdfbox.pdmodel.interactive.action.PDActionJavaScript;
+import org.apache.pdfbox.pdmodel.interactive.action.PDActionLaunch;
 import org.w3c.dom.*;
 import javax.xml.parsers.*;
 import javax.xml.transform.*;
@@ -177,18 +187,28 @@ public class XRechnungViewer {
 
     /* ----------------------------- Pipeline ----------------------------- */
 
+    static final String NO_INVOICE_IN_PDF = "Das PDF enthält keine eingebettete Rechnungs-XML (kein ZUGFeRD-/Factur-X-Dokument).";
+
     static Map<String, Object> process(byte[] original, String name) throws Exception {
-        byte[] raw = original;
-        String container = "XML";
-        String embeddedName = null;
-        if (original.length > 4 && original[0] == '%' && original[1] == 'P' && original[2] == 'D' && original[3] == 'F') {
-            Object[] att = extractPdfAttachment(original);
-            if (att == null) throw new IllegalArgumentException(
-                    "Das PDF enthält keine eingebettete Rechnungs-XML (kein ZUGFeRD-/Factur-X-Dokument).");
-            raw = (byte[]) att[0];
-            embeddedName = (String) att[1];
-            container = "PDF (ZUGFeRD/Factur-X)";
+        if (!isPdf(original)) return analyzeXml(original, name, original.length, null);
+        // PDF einmal laden: fuer die eingebettete XML und fuer die Container-Pruefung
+        PDDocument pdf;
+        try { pdf = Loader.loadPDF(original); } catch (IOException e) { throw new IllegalArgumentException(NO_INVOICE_IN_PDF); }
+        try (pdf) {
+            Embedded att;
+            // beschaedigter Namensbaum oder Anhang-Stream: wie "keine XML" behandeln, nicht als 500
+            try { att = findInvoiceAttachment(pdf); } catch (Exception e) { att = null; }
+            if (att == null) throw new IllegalArgumentException(NO_INVOICE_IN_PDF);
+            Map<String, Object> out = analyzeXml(att.data(), name, original.length, att.name());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> hdr = (Map<String, Object>) ((Map<String, Object>) out.get("model")).get("header");
+            out.put("pdfCheck", pdfChecks(pdf, att, (String) hdr.get("specId")));
+            return out;
         }
+    }
+
+    static Map<String, Object> analyzeXml(byte[] raw, String name, int sizeBytes, String embeddedName) throws Exception {
+        String container = embeddedName == null ? "XML" : "PDF (ZUGFeRD/Factur-X)";
         Document src = parseXml(raw);
         Element root = src.getDocumentElement();
         String ns = root.getNamespaceURI() == null ? "" : root.getNamespaceURI();
@@ -219,6 +239,7 @@ public class XRechnungViewer {
 
         // Validierung gegen offizielle XRechnung-Pruefkonfiguration
         Map<String, Object> validation = validate(raw, name);
+        addLineNumbers(raw, validation);
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
@@ -226,7 +247,7 @@ public class XRechnungViewer {
         out.put("container", container);
         if (embeddedName != null) out.put("embeddedName", embeddedName);
         out.put("fileName", name);
-        out.put("sizeBytes", original.length);
+        out.put("sizeBytes", sizeBytes);
         out.put("sourceXml", new String(raw, StandardCharsets.UTF_8));
         out.put("validation", validation);
         out.put("officialHtml", officialHtml);
@@ -238,6 +259,58 @@ public class XRechnungViewer {
         out.put("analysisId", analysisId);
         out.put("model", modelMap);
         return out;
+    }
+
+    /* ------------------------- Zeilen zu Meldungen ---------------------- */
+
+    /** XSD-Meldungen des Validators nennen die Stelle als "Zeile: 15 Spalte: 50". */
+    static final java.util.regex.Pattern XSD_POS = java.util.regex.Pattern.compile("Zeile:\\s*(\\d+)\\s*Spalte:\\s*(\\d+)");
+    /**
+     * Schematron-Pfade haben die Form /Q{ns}Name[1]/Q{ns}Name[2]/@attr. Nur genau diese Form wird
+     * ausgewertet; der Pfad enthaelt Namespaces aus der (fremden) Rechnung und darf daher nichts
+     * anderes als Schritte mit Positionsangabe enthalten (keine Funktionen wie doc()).
+     */
+    static final java.util.regex.Pattern SCH_PATH = java.util.regex.Pattern.compile(
+            "(?:/(?:@?(?:Q\\{[^{}'\"()]*\\})?[A-Za-z_][\\w.\\-]*(?:\\[\\d+\\])?|text\\(\\)(?:\\[\\d+\\])?))+");
+
+    /**
+     * Ergaenzt jede Pruefmeldung um die Zeile im Quelldokument ("line"), damit die Oberflaeche
+     * an die Stelle im XML-Quelltext springen kann. Fehler hier sind unkritisch: die Meldung
+     * bleibt dann ohne Zeilenangabe.
+     */
+    static void addLineNumbers(byte[] raw, Map<String, Object> validation) {
+        Object o = validation.get("messages");
+        if (!(o instanceof List<?> msgs) || msgs.isEmpty()) return;
+        XdmNode doc = null;
+        XPathCompiler xc = null;
+        for (Object mo : msgs) {
+            if (!(mo instanceof Map<?, ?> raw0)) continue;
+            @SuppressWarnings("unchecked") Map<String, Object> m = (Map<String, Object>) raw0;
+            String path = (String) m.get("path");
+            if (path == null || path.isBlank()) continue;
+            var xm = XSD_POS.matcher(path);
+            if (xm.find()) {
+                m.put("line", Integer.parseInt(xm.group(1)));
+                m.put("column", Integer.parseInt(xm.group(2)));
+                continue;
+            }
+            if (!SCH_PATH.matcher(path).matches()) continue;
+            try {
+                if (doc == null) {
+                    // raw wurde bereits mit parseXml (ohne DOCTYPE) erfolgreich gelesen
+                    net.sf.saxon.s9api.DocumentBuilder db = saxon.newDocumentBuilder();
+                    db.setLineNumbering(true);
+                    doc = db.build(new StreamSource(new ByteArrayInputStream(raw)));
+                    xc = saxon.newXPathCompiler();
+                }
+                XdmItem it = xc.evaluateSingle(path, doc);
+                if (!(it instanceof XdmNode n)) continue;
+                if (n.getNodeKind() == XdmNodeKind.ATTRIBUTE || n.getNodeKind() == XdmNodeKind.TEXT) n = n.getParent();
+                if (n != null && n.getLineNumber() > 0) m.put("line", n.getLineNumber());
+            } catch (Exception | StackOverflowError ignored) {
+                // Pfad nicht aufloesbar: Meldung ohne Zeile anzeigen
+            }
+        }
     }
 
     /** Liefert einen Anhang (BG-24) aus dem Zwischenspeicher. */
@@ -281,42 +354,308 @@ public class XRechnungViewer {
         return MIME_ALIASES.getOrDefault(m, m);
     }
 
-    /**
-     * Liest die eingebettete Rechnungs-XML aus einem ZUGFeRD-/Factur-X-PDF (PDF/A-3).
-     * Bevorzugt Dateianhaenge mit ZUGFeRD-/factur-x-/XRechnung-Namen, sonst text/xml.
-     */
-    static Object[] extractPdfAttachment(byte[] pdf) {
+    /** Eingebettete Rechnungs-XML eines ZUGFeRD-/Factur-X-PDFs. */
+    record Embedded(String name, PDComplexFileSpecification spec, byte[] data) {}
+
+    static boolean isPdf(byte[] b) {
+        return b.length > 4 && b[0] == '%' && b[1] == 'P' && b[2] == 'D' && b[3] == 'F';
+    }
+
+    /** Fuer die Beispielliste: PDF laden und die Rechnungs-XML lesen (null, wenn keine da ist). */
+    static Embedded extractPdfAttachment(byte[] pdf) {
         try (PDDocument doc = Loader.loadPDF(pdf)) {
-            PDDocumentNameDictionary names = new PDDocumentNameDictionary(doc.getDocumentCatalog());
-            PDEmbeddedFilesNameTreeNode tree = names.getEmbeddedFiles();
-            if (tree == null) return null;
-            Map<String, PDComplexFileSpecification> map = tree.getNames();
-            if (map == null || map.isEmpty()) return null;
-
-            PDComplexFileSpecification preferred = null;
-            String preferredName = null;
-            PDComplexFileSpecification anyXml = null;
-            String anyXmlName = null;
-
-            for (var e : map.entrySet()) {
-                PDComplexFileSpecification fs = e.getValue();
-                if (fs == null) continue;
-                String k = e.getKey() == null ? "" : e.getKey().toLowerCase(Locale.ROOT);
-                boolean isXml = k.endsWith(".xml");
-                if (isXml && (k.contains("zugferd") || k.contains("factur-x") || k.contains("xrechnung") || k.contains("order-x"))) {
-                    preferred = fs; preferredName = e.getKey(); break;
-                }
-                if (isXml && anyXml == null) { anyXml = fs; anyXmlName = e.getKey(); }
-            }
-            PDComplexFileSpecification pick = preferred != null ? preferred : anyXml;
-            String pickName = preferred != null ? preferredName : anyXmlName;
-            if (pick == null) return null;
-            PDEmbeddedFile ef = pick.getEmbeddedFile();
-            if (ef == null) return null;
-            return new Object[]{ ef.toByteArray(), pickName };
+            return findInvoiceAttachment(doc);
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /**
+     * Sucht die eingebettete Rechnungs-XML in einem ZUGFeRD-/Factur-X-PDF (PDF/A-3).
+     * Bevorzugt Dateianhaenge mit ZUGFeRD-/factur-x-/XRechnung-Namen, sonst die erste .xml.
+     */
+    static Embedded findInvoiceAttachment(PDDocument doc) throws IOException {
+        Map.Entry<String, PDComplexFileSpecification> pick = null;
+        for (var e : embeddedFiles(doc).entrySet()) {
+            String k = e.getKey() == null ? "" : e.getKey().toLowerCase(Locale.ROOT);
+            if (!k.endsWith(".xml")) continue;
+            if (k.contains("zugferd") || k.contains("factur-x") || k.contains("xrechnung") || k.contains("order-x")) { pick = e; break; }
+            if (pick == null) pick = e;
+        }
+        if (pick == null) return null;
+        PDEmbeddedFile ef = embeddedFile(pick.getValue());
+        return ef == null ? null : new Embedded(pick.getKey(), pick.getValue(), ef.toByteArray());
+    }
+
+    /** Eingebettete Datei aus /EF: /F, sonst /UF oder die plattformspezifischen Eintraege. */
+    static PDEmbeddedFile embeddedFile(PDComplexFileSpecification fs) {
+        PDEmbeddedFile ef = fs.getEmbeddedFile();
+        if (ef == null) ef = fs.getEmbeddedFileUnicode();
+        if (ef == null) ef = fs.getEmbeddedFileUnix();
+        if (ef == null) ef = fs.getEmbeddedFileDos();
+        if (ef == null) ef = fs.getEmbeddedFileMac();
+        return ef;
+    }
+
+    /** Alle eingebetteten Dateien (EmbeddedFiles-Namensbaum, auch mit Unterknoten /Kids). */
+    static Map<String, PDComplexFileSpecification> embeddedFiles(PDDocument doc) throws IOException {
+        Map<String, PDComplexFileSpecification> out = new LinkedHashMap<>();
+        PDDocumentNameDictionary names = new PDDocumentNameDictionary(doc.getDocumentCatalog());
+        PDEmbeddedFilesNameTreeNode tree = names.getEmbeddedFiles();
+        if (tree != null) collectNames(tree, out, 0);
+        return out;
+    }
+
+    static void collectNames(org.apache.pdfbox.pdmodel.common.PDNameTreeNode<PDComplexFileSpecification> node,
+                             Map<String, PDComplexFileSpecification> out, int depth) throws IOException {
+        if (depth > 20) return; // Schutz vor zyklischen Baeumen
+        Map<String, PDComplexFileSpecification> m = node.getNames();
+        if (m != null) m.forEach((k, v) -> { if (v != null) out.putIfAbsent(k, v); });
+        var kids = node.getKids();
+        if (kids != null) for (var k : kids) collectNames(k, out, depth + 1);
+    }
+
+    /* ------------------------------ Profil ------------------------------ */
+
+    /**
+     * Profil der Rechnung aus der Spezifikationskennung (BT-24). key ist zugleich die Schreibweise
+     * des XMP-ConformanceLevel (ohne Leer-/Sonderzeichen); die Oberflaeche erklaert Profile ohne
+     * Pruefszenario anhand von key.
+     */
+    record Profile(String key, String name) {}
+
+    static final java.util.regex.Pattern FX_LEVEL = java.util.regex.Pattern.compile("[12]p0:(minimum|basicwl|basic|extended)\\b");
+
+    static Profile profileOf(String specId) {
+        if (specId == null || specId.isBlank()) return new Profile("NONE", "keine Angabe");
+        String s = specId.trim().toLowerCase(Locale.ROOT);
+        if (s.equals("urn:cen.eu:en16931:2017")) return new Profile("EN16931", "EN 16931 (bei ZUGFeRD: Profil EN 16931 / COMFORT)");
+        if (s.contains("xrechnung:cvd")) return new Profile("XRECHNUNG", "XRechnung 3.0 CVD");
+        if (s.contains("xrechnung_3.0") && s.contains("extension")) return new Profile("XRECHNUNG", "XRechnung 3.0 Extension");
+        if (s.contains("xrechnung_3.0")) return new Profile("XRECHNUNG", "XRechnung 3.0");
+        if (s.contains("xrechnung")) return new Profile("XRECHNUNG_ALT", "XRechnung (ältere Version)");
+        var m = FX_LEVEL.matcher(s);
+        if (m.find()) {
+            String key = m.group(1).toUpperCase(Locale.ROOT);
+            return new Profile(key, "ZUGFeRD/Factur-X " + (key.equals("BASICWL") ? "BASIC WL" : key));
+        }
+        if (s.contains("peppol.eu:2017:poacc:billing")) return new Profile("PEPPOL", "Peppol BIS Billing 3.0");
+        return new Profile("UNKNOWN", "unbekannt");
+    }
+
+    /* ------------------------ PDF-Container (ZUGFeRD) ------------------- */
+
+    static final String NS_PDFAID = "http://www.aiim.org/pdfa/ns/id/";
+    static final String NS_RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    static final List<String> FX_PROPS = List.of("DocumentType", "DocumentFileName", "Version", "ConformanceLevel");
+
+    /**
+     * Eigene Plausibilitaetspruefung des ZUGFeRD-/Factur-X-Containers mit PDFBox: die wichtigsten
+     * PDF/A-3- und Factur-X-Anforderungen, die sich ohne vollstaendigen PDF/A-Validator pruefen
+     * lassen. Ersetzt keine Pruefung nach ISO 19005-3 (dafuer waere veraPDF noetig).
+     */
+    static Map<String, Object> pdfChecks(PDDocument doc, Embedded att, String specId) {
+        List<Object> checks = new ArrayList<>();
+        String attName = att.name();
+        try {
+            PDDocumentCatalog cat = doc.getDocumentCatalog();
+
+            // Kopf: PDF/A-3 beruht auf PDF 1.7 (ISO 32000-1)
+            float ver = doc.getVersion();
+            check(checks, "PDF-Version", ver <= 1.7f, "PDF " + ver, "PDF " + ver + " – PDF/A-3 erlaubt höchstens PDF 1.7");
+            check(checks, "Verschlüsselung", !doc.isEncrypted(), "nicht verschlüsselt", "Das PDF ist verschlüsselt – in PDF/A nicht erlaubt.");
+            COSArray id = doc.getDocument().getDocumentID();
+            check(checks, "Dokument-ID (Trailer)", id != null && id.size() == 2, "vorhanden", "fehlt – PDF/A verlangt eine /ID im Trailer");
+
+            // XMP-Metadaten: PDF/A-Kennung und Factur-X-Angaben
+            Document xmp = null;
+            PDMetadata md = cat.getMetadata();
+            if (md != null) {
+                try { xmp = parseXml(md.toByteArray()); } catch (Exception ignored) {}
+            }
+            String part = xmp == null ? null : xmpProp(xmp, NS_PDFAID, "part");
+            String conf = xmp == null ? null : xmpProp(xmp, NS_PDFAID, "conformance");
+            String pdfaLabel = "PDF/A-Kennung (XMP)";
+            if (md == null) check(checks, pdfaLabel, "fail", "Keine XMP-Metadaten im Dokumentkatalog – das PDF ist kein PDF/A.");
+            else if (xmp == null) check(checks, pdfaLabel, "fail", "XMP-Metadaten sind kein lesbares XML.");
+            else if (part == null) check(checks, pdfaLabel, "fail", "pdfaid:part fehlt – das PDF gibt sich nicht als PDF/A aus.");
+            else if (!"3".equals(part)) check(checks, pdfaLabel, "fail",
+                    "PDF/A-" + part + (conf == null ? "" : conf.toLowerCase(Locale.ROOT)) + " – ZUGFeRD/Factur-X verlangt PDF/A-3 (nur dort dürfen beliebige Dateien eingebettet werden).");
+            else if (conf == null || !Set.of("A", "B", "U").contains(conf.toUpperCase(Locale.ROOT)))
+                check(checks, pdfaLabel, "fail", "PDF/A-3, aber Konformitätsstufe (pdfaid:conformance) fehlt oder ist ungültig: " + conf);
+            else check(checks, pdfaLabel, "ok", "PDF/A-3" + conf.toLowerCase(Locale.ROOT));
+
+            String fxNs = xmp == null ? null : facturXNamespace(xmp);
+            Map<String, String> fx = new LinkedHashMap<>();
+            if (fxNs != null) for (String p : FX_PROPS) fx.put(p, xmpProp(xmp, fxNs, p));
+            List<String> missing = FX_PROPS.stream().filter(p -> fx.get(p) == null).toList();
+            String fxFile = fx.get("DocumentFileName"), fxLevel = fx.get("ConformanceLevel");
+            if (fxNs == null) check(checks, "Factur-X-Metadaten (XMP)", "fail",
+                    "Keine ZUGFeRD-/Factur-X-Angaben in den XMP-Metadaten (" + String.join(", ", FX_PROPS) + ").");
+            else check(checks, "Factur-X-Metadaten (XMP)", missing.isEmpty(),
+                    fx.get("DocumentType") + " · Version " + fx.get("Version") + " · Profil " + fxLevel,
+                    "Es fehlt: " + String.join(", ", missing));
+
+            if (fxNs != null) {
+                // namespaceURI kann als Element oder (RDF-Kurzform) als Attribut stehen
+                boolean described = false;
+                for (Element e : all(xmp.getDocumentElement(), "*")) {
+                    described = ("namespaceURI".equals(e.getLocalName()) && fxNs.equals(e.getTextContent().trim()))
+                            || attributeValues(e, "namespaceURI").contains(fxNs);
+                    if (described) break;
+                }
+                check(checks, "PDF/A-Erweiterungsschema", described,
+                        "Factur-X-Schema ist in pdfaExtension:schemas beschrieben",
+                        "Die Factur-X-Eigenschaften sind nicht als PDF/A-Erweiterungsschema beschrieben – PDF/A verlangt das für eigene XMP-Eigenschaften.");
+            }
+
+            // Profil in XMP und in der XML muessen zusammenpassen.
+            // Schreibweisen vereinheitlichen: "BASIC WL" / "BASIC-WL" / "BASICWL", "EN 16931" / "EN16931"
+            if (fxLevel != null) {
+                Profile xml = profileOf(specId);
+                String lv = fxLevel.toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9]", "");
+                if (lv.equals("COMFORT")) lv = "EN16931";
+                if (Set.of("NONE", "UNKNOWN", "PEPPOL").contains(xml.key())) check(checks, "Profil XMP ↔ XML", "warn",
+                        "XMP nennt " + fxLevel + ", die Spezifikationskennung der XML (BT-24) passt zu keinem ZUGFeRD-Profil: " + specId);
+                // XMP kennt nur "XRECHNUNG", unabhaengig von der XRechnung-Version
+                else check(checks, "Profil XMP ↔ XML", lv.equals(xml.key().startsWith("XRECHNUNG") ? "XRECHNUNG" : xml.key()), xml.name(),
+                        "XMP nennt " + fxLevel + ", die XML ist aber " + xml.name() + " (" + specId + ")");
+            }
+
+            // Eingebettete Rechnung
+            if (fxFile != null) check(checks, "Dateiname XMP ↔ Anhang", fxFile.equals(attName), attName,
+                    "XMP nennt „" + fxFile + "“, eingebettet ist „" + attName + "“");
+            Set<String> stdNames = Set.of("factur-x.xml", "zugferd-invoice.xml", "xrechnung.xml", "ZUGFeRD-invoice.xml");
+            check(checks, "Name des Anhangs", stdNames.contains(attName) ? "ok" : "warn", stdNames.contains(attName)
+                    ? attName
+                    : "„" + attName + "“ – üblich sind factur-x.xml (ab ZUGFeRD 2.1), zugferd-invoice.xml (2.0) oder xrechnung.xml (Profil XRECHNUNG)");
+
+            COSDictionary fd = att.spec().getCOSObject();
+            String rel = fd.getNameAsString(COSName.getPDFName("AFRelationship"));
+            Set<String> okRel = Set.of("Data", "Source", "Alternative");
+            check(checks, "AFRelationship", rel == null ? "fail" : okRel.contains(rel) ? "ok" : "warn", rel == null
+                    ? "fehlt – PDF/A-3 verlangt die Angabe, in welcher Beziehung der Anhang zum Dokument steht"
+                    : rel + (okRel.contains(rel) ? "" : " – Factur-X erlaubt Data, Source oder Alternative"));
+            boolean f = fd.containsKey(COSName.F), uf = fd.containsKey(COSName.UF);
+            check(checks, "Dateiangabe /F und /UF", f && uf, "beide vorhanden",
+                    "Es fehlt " + (!f && !uf ? "/F und /UF" : !f ? "/F" : "/UF") + " – PDF/A-3 verlangt beide");
+            PDEmbeddedFile ef = embeddedFile(att.spec());
+            String sub = ef == null ? null : ef.getSubtype();
+            check(checks, "MIME-Typ des Anhangs", "text/xml".equals(sub) || "application/xml".equals(sub), sub,
+                    sub == null ? "fehlt (/Subtype) – PDF/A-3 verlangt den MIME-Typ" : sub + " – erwartet text/xml");
+            boolean inAf = false;
+            if (cat.getCOSObject().getDictionaryObject(COSName.AF) instanceof COSArray af) {
+                for (int i = 0; i < af.size() && !inAf; i++) {
+                    COSBase e = af.getObject(i);
+                    inAf = e == fd || (e instanceof COSDictionary d
+                            && (attName.equals(d.getString(COSName.UF)) || attName.equals(d.getString(COSName.F))));
+                }
+            }
+            check(checks, "Verknüpfung im Katalog (/AF)", inAf, "Anhang ist im /AF-Array des Dokuments eingetragen",
+                    "Anhang fehlt im /AF-Array des Dokumentkatalogs – PDF/A-3 verlangt diese Verknüpfung");
+
+            // OutputIntent mit ICC-Profil
+            boolean oi = cat.getOutputIntents().stream().anyMatch(i ->
+                    "GTS_PDFA1".equals(i.getCOSObject().getNameAsString(COSName.S)) && i.getDestOutputIntent() != null);
+            check(checks, "OutputIntent (ICC-Profil)", oi, "GTS_PDFA1 mit eingebettetem ICC-Profil",
+                    "Kein OutputIntent GTS_PDFA1 mit ICC-Profil – PDF/A verlangt eine eindeutige Farbdefinition");
+
+            // Schriften
+            Set<String> notEmbedded = new TreeSet<>();
+            Set<COSBase> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+            int pageNo = 0;
+            for (PDPage page : doc.getPages()) {
+                if (++pageNo > 500) break; // Laufzeit begrenzen
+                fonts(page.getResources(), notEmbedded, seen, 0);
+            }
+            check(checks, "Schriften eingebettet", notEmbedded.isEmpty(), "alle Schriften eingebettet",
+                    "nicht eingebettet: " + String.join(", ", notEmbedded));
+
+            // Aktive Inhalte
+            List<String> active = new ArrayList<>();
+            PDDocumentNameDictionary names = cat.getNames();
+            if (names != null && names.getJavaScript() != null) active.add("JavaScript (Namensverzeichnis)");
+            try {
+                Object oa = cat.getOpenAction();
+                if (oa instanceof PDActionJavaScript) active.add("JavaScript beim Öffnen");
+                if (oa instanceof PDActionLaunch) active.add("Programmstart beim Öffnen");
+            } catch (IOException ignored) {}
+            check(checks, "Aktive Inhalte", active.isEmpty(), "kein JavaScript, keine Programmstarts",
+                    String.join(", ", active) + " – in PDF/A verboten");
+        } catch (Exception e) {
+            check(checks, "PDF lesen", "fail", "Das PDF konnte nicht vollständig gelesen werden: " + e.getMessage());
+        }
+        return Map.of("checks", checks);
+    }
+
+    static void check(List<Object> list, String label, boolean ok, String okDetail, String failDetail) {
+        check(list, label, ok ? "ok" : "fail", ok ? okDetail : failDetail);
+    }
+
+    static void check(List<Object> list, String label, String status, String detail) {
+        Map<String, Object> c = new LinkedHashMap<>();
+        c.put("label", label);
+        c.put("status", status);
+        c.put("detail", detail);
+        list.add(c);
+    }
+
+    /** Sammelt nicht eingebettete Schriften, auch in Formular-XObjects (rekursiv, begrenzt). */
+    static void fonts(PDResources res, Set<String> notEmbedded, Set<COSBase> seen, int depth) {
+        if (res == null || depth > 10 || !seen.add(res.getCOSObject())) return;
+        try {
+            for (COSName n : res.getFontNames()) {
+                PDFont f = res.getFont(n);
+                if (f != null && !f.isEmbedded()) notEmbedded.add(f.getName() == null ? n.getName() : f.getName());
+            }
+            for (COSName n : res.getXObjectNames()) {
+                PDXObject x = res.getXObject(n);
+                if (x instanceof PDFormXObject form) fonts(form.getResources(), notEmbedded, seen, depth + 1);
+            }
+        } catch (IOException ignored) {}
+    }
+
+    /** Werte aller Attribute eines Elements mit diesem lokalen Namen (beliebiger Namespace). */
+    static List<String> attributeValues(Element e, String localName) {
+        List<String> out = new ArrayList<>();
+        NamedNodeMap at = e.getAttributes();
+        for (int j = 0; j < at.getLength(); j++) {
+            Node a = at.item(j);
+            if (localName.equals(a.getLocalName())) out.add(a.getNodeValue().trim());
+        }
+        return out;
+    }
+
+    static List<Element> rdfDescriptions(Document xmp) {
+        List<Element> out = new ArrayList<>();
+        NodeList ds = xmp.getElementsByTagNameNS(NS_RDF, "Description");
+        for (int i = 0; i < ds.getLength(); i++) out.add((Element) ds.item(i));
+        return out;
+    }
+
+    /** XMP-Eigenschaft lesen: als Attribut von rdf:Description oder als Kindelement. */
+    static String xmpProp(Document xmp, String ns, String name) {
+        for (Element d : rdfDescriptions(xmp)) {
+            if (d.hasAttributeNS(ns, name)) return d.getAttributeNS(ns, name).trim();
+            for (Element c : kids(d, name)) if (ns.equals(c.getNamespaceURI())) {
+                String t = c.getTextContent();
+                if (t != null && !t.isBlank()) return t.trim();
+            }
+        }
+        return null;
+    }
+
+    /** Namespace der Factur-X-/ZUGFeRD-Eigenschaften (je nach Version verschieden). */
+    static String facturXNamespace(Document xmp) {
+        Set<String> marker = Set.of("ConformanceLevel", "DocumentFileName");
+        for (Element d : rdfDescriptions(xmp)) {
+            NamedNodeMap at = d.getAttributes();
+            for (int j = 0; j < at.getLength(); j++)
+                if (marker.contains(at.item(j).getLocalName())) return at.item(j).getNamespaceURI();
+            for (Element c : kids(d, null))
+                if (marker.contains(c.getLocalName())) return c.getNamespaceURI();
+        }
+        return null;
     }
 
     static String transformToXml(XsltExecutable x, Source src, Map<QName, XdmValue> params) throws SaxonApiException {
@@ -486,6 +825,9 @@ public class XRechnungViewer {
             h.put("processType", txt(pc, "Business_process_type"));
             h.put("specId", txt(pc, "Specification_identifier"));
         }
+        Profile profile = profileOf((String) h.get("specId"));
+        h.put("profile", profile.key());
+        h.put("profileName", profile.name());
         Element ip = first(inv, "INVOICING_PERIOD");
         if (ip != null) {
             h.put("periodStart", txt(ip, "Invoicing_period_start_date"));
@@ -878,9 +1220,9 @@ public class XRechnungViewer {
                     boolean pdf = fn.toLowerCase(Locale.ROOT).endsWith(".pdf");
                     byte[] xml = bytes;
                     if (pdf) {
-                        Object[] att = extractPdfAttachment(bytes);
+                        Embedded att = extractPdfAttachment(bytes);
                         if (att == null) { m.put("format", "PDF (ohne XML)"); m.put("title", fn); out.add(m); return; }
-                        xml = (byte[]) att[0];
+                        xml = att.data();
                         m.put("container", "PDF");
                     } else {
                         m.put("container", "XML");

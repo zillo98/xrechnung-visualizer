@@ -40,6 +40,7 @@
   <!-- Result -->
   <section id="result" hidden>
     <div id="status-banner" class="status"></div>
+    <div id="profile-note" class="profile-note" hidden></div>
 
     <div class="layout">
       <aside class="side">
@@ -59,6 +60,15 @@
         <div class="card">
           <h3>Dokument</h3>
           <table class="kv" id="doc-kv"></table>
+        </div>
+
+        <!-- PDF-Container (nur bei ZUGFeRD/Factur-X) -->
+        <div class="card" id="pdf-card" hidden>
+          <h3>PDF-Container (ZUGFeRD) <span id="pdf-count" class="count"></span></h3>
+          <p class="pdf-note">Eigene Plausibilitätsprüfung der wichtigsten PDF/A-3- und Factur-X-Anforderungen.
+            Sie ersetzt <strong>keine</strong> vollständige PDF/A-Validierung (dafür wäre veraPDF nötig)
+            und fließt nicht in das Prüfergebnis des KoSIT-Validators ein.</p>
+          <ul id="pdf-checks" class="pdf-checks"></ul>
         </div>
 
         <!-- Anlagen -->
@@ -119,7 +129,8 @@
             <button class="btn small active" data-sev="all" id="btn-sev-all">Alle</button>
             <button class="btn small" data-sev="error">Fehler</button>
             <button class="btn small" data-sev="warning">Warnungen</button>
-            <button class="btn small" data-sev="info">Hinweise</button>
+            <button class="btn small" data-sev="information">Hinweise</button>
+            <button class="btn small btn-report-dl" title="Offiziellen Prüfbericht des KoSIT-Validators als HTML-Datei speichern">Prüfbericht herunterladen ↓</button>
           </div>
           <div id="validation"></div>
         </div>
@@ -134,6 +145,7 @@
         <div id="tab-report" class="tab-pane">
           <div class="official-note">
             Im Originalformat erzeugter Prüfbericht des <strong>KoSIT-Validators</strong> (XRechnung-Prüfkonfiguration 3.0.2).
+            <button class="btn small btn-report-dl" title="Prüfbericht als HTML-Datei speichern">Als HTML herunterladen ↓</button>
           </div>
           <iframe id="report-frame" title="Offizieller Prüfbericht" sandbox="allow-scripts"></iframe>
         </div>

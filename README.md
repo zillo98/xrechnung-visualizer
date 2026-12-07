@@ -15,7 +15,8 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
 - **Übersicht**: Statusbanner, Kennzahlen, Parteien, Rechnungspositionen,
   MwSt-Aufstellung, Zahlungsangaben, Rabatte/Zuschläge, Verfahrensablauf
 - **Offizielle KoSIT-Darstellung** (HTML aus der `xrechnung-visualization`-Komponente)
-- **Offizieller Prüfbericht** im Original-HTML des Validators
+- **Offizieller Prüfbericht** im Original-HTML des Validators, auch als HTML-Datei
+  herunterladbar (z. B. um ihn dem Rechnungssteller zurückzuschicken)
 - **Anlagen** (BG-24): eingebettete Dateien (BT-125, Base64) werden als Karte gelistet und
   über einen eigenen Endpunkt im Original-MIME geöffnet; externe Verweise (BT-124) als Link
 - **Unterpositionen** (CII `IncludedSubordinateTradeLineItem`): als eingerückte Zeilen
@@ -25,7 +26,14 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
 - **Erklärungen zu Prüfmeldungen**: Unter jeder Originalmeldung steht eine kurze deutsche
   Erläuterung (`web/rule-explanations.js`). Sie ist **inoffiziell** und ersetzt die
   Originalmeldung nicht; die verbindliche deutsche Fassung der EN 16931 ist die DIN EN 16931-1
-- **XML-Quelltext** mit Syntax-Highlighting
+- **Sprung zur Fehlerstelle**: Jede Prüfmeldung nennt die Zeile im Quelldokument; ein Klick
+  öffnet den XML-Quelltext an dieser Stelle und markiert die Zeile. Bei Schematron-Meldungen
+  wird der XPath-Pfad aus dem Bericht im Quelldokument aufgelöst, bei Schema-Meldungen die
+  Zeile aus der Meldung übernommen
+- **Profil-Hinweis**: Greift kein Prüfszenario (z. B. ZUGFeRD BASIC/EXTENDED, Peppol BIS,
+  XRechnung 2.x), meldet die App „nicht geprüft“ statt „konform“ und erklärt, welches Profil
+  die Rechnung nennt und warum es nicht geprüft wurde
+- **XML-Quelltext** mit Syntax-Highlighting und Zeilennummern
 
 ### Unterpositionen
 
@@ -40,18 +48,39 @@ die Beträge der Unterpositionen fließen **nicht** in BT-106 (Summe der Positio
 
 ### Grenzen bei ZUGFeRD
 
-Geprüft wird die **eingebettete XML**, nicht das PDF selbst. Die Prüfkonfiguration
-kennt diese `CustomizationID`s:
+Der KoSIT-Validator prüft die **eingebettete XML**. Die Prüfkonfiguration kennt diese
+Spezifikationskennungen (BT-24):
 
-| ZUGFeRD-Profil | CustomizationID | Ergebnis |
+| ZUGFeRD-Profil | Spezifikationskennung | Ergebnis |
 |---|---|---|
 | EN 16931 / COMFORT | `urn:cen.eu:en16931:2017` | vollständig geprüft |
 | XRECHNUNG | `…xrechnung_3.0` | vollständig geprüft |
-| EXTENDED | `…#conformant#…:extended` | kein Szenario (nicht abgedeckt) |
-| BASIC / BASIC WL / MINIMUM | `…#compliant#…:basic` usw. | kein Szenario (nicht abgedeckt) |
+| EXTENDED | `…#conformant#…:extended` | kein Szenario, Hinweis in der App |
+| BASIC / BASIC WL / MINIMUM | `…#compliant#…:basic` usw. | kein Szenario, Hinweis in der App |
 
-Die PDF/A-3-Konformität (XMP-Metadaten, ICC-Profil, Anhangstruktur) wird **nicht**
-geprüft — dafür wäre veraPDF nötig.
+**PDF-Container**: Für PDFs prüft die App zusätzlich selbst (mit PDFBox, ohne weitere
+Bibliothek) die wichtigsten PDF/A-3- und Factur-X-Anforderungen:
+
+- PDF-Version ≤ 1.7, keine Verschlüsselung, Dokument-ID im Trailer
+- XMP-Metadaten mit `pdfaid:part=3` und Konformitätsstufe
+- Factur-X-Angaben im XMP (DocumentType, DocumentFileName, Version, ConformanceLevel)
+  samt PDF/A-Erweiterungsschema
+- Profil im XMP passt zur Spezifikationskennung der XML, Dateiname im XMP passt zum Anhang
+- Anhang: `AFRelationship`, `/F` und `/UF`, MIME-Typ `text/xml`, Eintrag im `/AF`-Array
+- OutputIntent `GTS_PDFA1` mit ICC-Profil
+- alle Schriften eingebettet, kein JavaScript und kein Programmstart beim Öffnen
+
+Das ist eine **Plausibilitätsprüfung**, keine vollständige Validierung nach ISO 19005-3.
+Sie fließt nicht in das Ergebnis des KoSIT-Validators ein. Für eine vollständige
+PDF/A-Prüfung wäre veraPDF nötig.
+
+`samples/beispielrechnung-zugferd.pdf` ist ein PDF/A-3b, das alle Punkte erfüllt.
+`samples/fehlerfall-zugferd-ohne-pdfa.pdf` ist ein einfaches PDF mit Anhang. Beide erzeugt
+`tools/MakeZugferd.java` (mit `--ohne-pdfa` für den Fehlerfall):
+
+```
+java -cp lib\pdfbox-app-3.0.8.jar tools\MakeZugferd.java samples\beispielrechnung-cii.xml samples\beispielrechnung-zugferd.pdf
+```
 
 ![Ergebnis](docs/02-ergebnis.png)
 ![Prüfbericht](docs/03-pruefbericht.png)
@@ -90,7 +119,7 @@ xrechnung-visualizer/
 ├─ build.bat                  Bauen (App kompilieren + Laufzeit per jlink)
 ├─ start.bat                  Start (Java + Browser)
 ├─ app/XRechnungViewer.java   Webserver + Pipeline (eine Datei, Java 21)
-├─ tools/MakeZugferd.java     erzeugt Test-PDF mit eingebetteter XML
+├─ tools/MakeZugferd.java     erzeugt Test-PDF (PDF/A-3b oder einfach) mit eingebetteter XML
 ├─ web/                       Oberfläche (HTML/CSS/JS, ohne Frameworks)
 ├─ samples/                   Beispieldateien (CII, UBL, Gutschrift, Fehlerfall, ZUGFeRD-PDF)
 ├─ vendor/                    offizielle KoSIT-Komponenten (Apache-2.0)
@@ -124,7 +153,8 @@ Die Modulliste für `jlink` steht in `build.bat`. Sie stammt aus
    Prozess, einmal beim Start mit `scenarios.xml` und Repository `vendor/config` geladen;
    der Report wird als XML gelesen
 5. **JSON-Aufbereitung** – strukturiertes Rechnungsmodell aus dem semantischen
-   Modell, Meldungsliste aus dem HTML-Prüfbericht im Report
+   Modell, Meldungsliste aus dem HTML-Prüfbericht im Report (mit Zeilennummer je Meldung)
+6. **PDF-Container** (nur bei PDFs) – eigene PDF/A-3-/Factur-X-Plausibilitätsprüfung mit PDFBox
 
 ## Komponenten (Herkunft und Lizenz)
 

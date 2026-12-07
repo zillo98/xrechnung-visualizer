@@ -17,6 +17,7 @@
     validation: $("#validation"), valCount: $("#val-count"),
     officialFrame: $("#official-frame"), reportFrame: $("#report-frame"),
     xmlView: $("#xml-view"), xmlMeta: $("#xml-meta"),
+    profileNote: $("#profile-note"), pdfCard: $("#pdf-card"), pdfChecks: $("#pdf-checks"), pdfCount: $("#pdf-count"),
   };
 
   let state = { raw: "", name: "", res: null, filter: "all" };
@@ -46,6 +47,37 @@
     "42": "Überweisung auf Bankkonto", "48": "Kartenzahlung", "49": "Lastschrift (SEPA)", "54": "Kreditkarte",
     "55": "Debitkarte", "58": "SEPA-Überweisung", "59": "SEPA-Lastschrift", "68": "Online-Zahlungsdienst",
     "97": "Ausgleich (Verrechnung)", "ZZZ": "Sonstige",
+  };
+
+  // Erklärung, wenn kein Prüfszenario greift. Das Profil (header.profile) bestimmt der Server aus der
+  // Spezifikationskennung (BT-24); die KoSIT-Prüfkonfiguration 3.0.2 hat Szenarien nur für
+  // XRechnung 3.0 (auch Extension und CVD) und reine EN 16931.
+  const NO_SCENARIO = "Die eingebaute KoSIT-Prüfkonfiguration (XRechnung 3.0.2) enthält dafür kein Prüfszenario, "
+    + "deshalb hat der Validator die Rechnung nicht gegen Regeln geprüft.";
+  const NO_EINVOICE = "Es ist als Buchungshilfe gedacht; nach dem BMF-Schreiben vom 15.10.2024 gilt es in "
+    + "Deutschland nicht als E-Rechnung. ";
+  const FX_SCHEMATRON = " Prüfen lässt sich das Profil mit den Schematron-Dateien aus dem ZUGFeRD-/Factur-X-Paket.";
+  const PROFILE_TEXT = {
+    // XRECHNUNG ohne Szenario: Kennung enthält "xrechnung_3.0", passt aber nicht exakt
+    XRECHNUNG: "Die Spezifikationskennung (BT-24) sieht nach XRechnung 3.0 aus, stimmt aber nicht genau mit "
+      + "einer der Kennungen überein, die die Prüfkonfiguration erwartet (für XRechnung 3.0: "
+      + "urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0). Prüfszenarien greifen nur "
+      + "bei exakt gleicher Kennung, deshalb wurde nicht geprüft. Häufige Ursache: Tippfehler oder ein "
+      + "veraltetes Präfix wie urn:xoev-de:kosit:standard:…",
+    XRECHNUNG_ALT: "Die Rechnung nennt eine XRechnung-Version vor 3.0. " + NO_SCENARIO
+      + " Die Prüfkonfiguration 3.0.2 deckt nur XRechnung 3.0 ab.",
+    MINIMUM: "MINIMUM enthält nur Kopf- und Summendaten, keine Rechnungspositionen und nicht alle Pflichtangaben "
+      + "einer Rechnung. " + NO_EINVOICE + NO_SCENARIO,
+    BASICWL: "BASIC WL („without lines“) enthält keine Rechnungspositionen und nicht alle Pflichtangaben einer "
+      + "Rechnung. " + NO_EINVOICE + NO_SCENARIO,
+    BASIC: "BASIC ist eine Teilmenge der EN 16931 (Kennung „compliant“): Es kommen nur Elemente vor, die auch die "
+      + "Norm kennt. " + NO_SCENARIO + FX_SCHEMATRON,
+    EXTENDED: "EXTENDED erweitert die EN 16931 um zusätzliche Elemente (Kennung „conformant“). " + NO_SCENARIO + FX_SCHEMATRON,
+    PEPPOL: "Peppol BIS Billing ist eine eigene Spezifikation auf Basis der EN 16931. " + NO_SCENARIO
+      + " Dafür gibt es eine eigene Prüfkonfiguration von OpenPeppol, die hier nicht enthalten ist.",
+    NONE: "Die Rechnung enthält keine Spezifikationskennung (BT-24). Ohne sie kann der Validator kein Prüfszenario auswählen.",
+    UNKNOWN: "Die Spezifikationskennung (BT-24) ist unbekannt. " + NO_SCENARIO
+      + " Geprüft werden nur XRechnung 3.0 (auch Extension und CVD) und reine EN-16931-Rechnungen.",
   };
 
   /* ------------------------------ Helpers ------------------------------ */
@@ -172,13 +204,84 @@
     renderVat(m);
     renderDocLevel(m);
     renderLines(m);
+    renderProfileNote(m, v);
+    renderPdfChecks(res.pdfCheck);
     renderValidation(v);
+    showTab("validation");
+    $$(".btn-report-dl").forEach((b) => { b.hidden = !v.reportHtml; });
     el.officialFrame.srcdoc = withTypeLabel(res.officialHtml) || "<p>Keine Darstellung erzeugt.</p>";
     el.reportFrame.srcdoc = v.reportHtml || "<p>Kein Prüfbericht vorhanden.</p>";
     const isPdf = (res.container || "").startsWith("PDF");
     el.xmlMeta.textContent = `${res.fileName} · ${(res.sizeBytes / 1024).toFixed(1)} KB · ${res.format}`
       + (isPdf ? ` · XML aus PDF extrahiert (${res.embeddedName || "Anhang"})` : "");
-    el.xmlView.innerHTML = highlightXml(res.sourceXml || "");
+    // XML-Ansicht erst beim ersten Öffnen des Tabs aufbauen (große Dateien: viele Zeilen)
+    el.xmlView.innerHTML = "";
+    state.xmlShown = false;
+    state.hlRow = null;
+  }
+
+  function renderXml() {
+    state.xmlShown = true;
+    el.xmlView.innerHTML = splitLines(highlightXml(state.raw)).map((l, i) =>
+      `<div class="xl" id="xl-${i + 1}"><span class="ln">${i + 1}</span><span class="lc">${l}</span></div>`).join("");
+  }
+
+  // Ohne passendes Szenario prüft der Validator nichts: erklären, welches Profil vorliegt und warum.
+  function renderProfileNote(m, v) {
+    if (v.scenario || v.error) { el.profileNote.hidden = true; return; }
+    const h = m.header || {};
+    el.profileNote.hidden = false;
+    el.profileNote.innerHTML = `<div class="pn-head">Erkanntes Profil: ${esc(h.profileName)}</div>
+      <p>${esc(PROFILE_TEXT[h.profile] || NO_SCENARIO)}</p>
+      ${m.header?.specId ? `<p class="pn-id">Spezifikationskennung (BT-24): <code>${esc(m.header.specId)}</code></p>` : ""}`;
+  }
+
+  function renderPdfChecks(pc) {
+    if (!pc) { el.pdfCard.hidden = true; return; }
+    el.pdfCard.hidden = false;
+    const checks = pc.checks || [];
+    const has = (st) => checks.some((c) => c.status === st);
+    const n = checks.filter((c) => c.status !== "ok").length;
+    el.pdfCount.textContent = n ? `${n} Auffälligkeit${n === 1 ? "" : "en"}` : "keine Auffälligkeiten";
+    el.pdfCount.className = "count " + (has("fail") ? "fail" : has("warn") ? "warn" : "ok");
+    const icon = { ok: "✓", fail: "✕", warn: "!" };
+    el.pdfChecks.innerHTML = checks.map((c) => `<li class="pc-${esc(c.status)}">
+      <span class="pc-icon">${icon[c.status] || "?"}</span>
+      <span class="pc-body"><span class="pc-label">${esc(c.label)}</span>
+      <span class="pc-detail">${esc(c.detail)}</span></span></li>`).join("");
+  }
+
+  function downloadReport() {
+    const html = state.res?.validation?.reportHtml;
+    if (!html) return;
+    const base = (state.res.fileName || "rechnung").replace(/\.[^.]+$/, "");
+    const blob = new Blob(["<!DOCTYPE html>\n" + html], { type: "text/html;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${base}-pruefbericht.html`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  function showTab(name) {
+    $$(".tab-btn").forEach((x) => x.classList.toggle("active", x.dataset.tab === name));
+    $$(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === "tab-" + name));
+    if (name === "xml" && !state.xmlShown && state.res) renderXml();
+  }
+
+  // Zur Zeile im XML-Quelltext springen und sie markieren
+  function gotoLine(n) {
+    showTab("xml");
+    const row = document.getElementById("xl-" + n);
+    if (!row) return;
+    state.hlRow?.classList.remove("hl");
+    row.classList.add("hl");
+    state.hlRow = row;
+    // ohne "smooth": mit content-visibility (style.css) sind die Zeilenhöhen vorher nur geschätzt,
+    // eine animierte Bewegung landet dann neben dem Ziel
+    row.scrollIntoView({ block: "center", behavior: "instant" });
   }
 
   // Die KoSIT-Darstellung zeigt bei "Rechnungsart" (BT-3) nur den Code; Bezeichnung ergänzen.
@@ -195,15 +298,19 @@
     const errs = s.error || 0, warns = s.warning || 0, infos = s.information || 0;
     let cls, icon, title;
     if (v.error) { cls = "warn"; icon = "!"; title = "Prüfung fehlgeschlagen"; }
-    else if (errs === 0) { cls = "ok"; icon = "✓"; title = "Konform zur XRechnung 3.0.2"; }
+    // Kein Szenario: der Validator hat nichts geprüft (und empfiehlt Zurückweisen) – nicht "konform" melden
+    else if (!v.scenario) { cls = "warn"; icon = "?"; title = "Nicht geprüft – kein Prüfszenario für dieses Profil"; }
+    // Bei reiner EN 16931 (Szenario "EN16931 (CII)" usw.) laufen die XRechnung-Regeln nicht mit
+    else if (errs === 0) { cls = "ok"; icon = "✓"; title = m.header?.profile === "XRECHNUNG" ? "Konform zur XRechnung 3.0.2" : "Konform zur EN 16931"; }
     else { cls = "err"; icon = "✕"; title = "Nicht konform – Dokument zurückweisen"; }
 
     const parts = [];
     if (errs) parts.push(`${errs} Fehler`);
     if (warns) parts.push(`${warns} Warnung${warns === 1 ? "" : "en"}`);
     if (infos) parts.push(`${infos} Hinweis${infos === 1 ? "" : "e"}`);
-    const counts = parts.length ? parts.join(" · ") : "keine Auffälligkeiten";
-    const scen = v.scenario ? `Erkanntes Szenario: ${esc(v.scenario)}` : (v.error ? esc(v.error).split("\n")[0] : "Kein Szenario erkannt");
+    const counts = parts.length ? parts.join(" · ") : (v.scenario ? "keine Auffälligkeiten" : "keine Regelprüfung");
+    const scen = v.scenario ? `Erkanntes Szenario: ${esc(v.scenario)}` : (v.error ? esc(v.error).split("\n")[0]
+      : `Profil: ${esc(m.header?.profileName)}`);
 
     el.status.className = "status " + cls;
     el.status.innerHTML = `
@@ -307,7 +414,7 @@
       ["Leistungsdatum", fmtDate(h.deliveryDate)],
       ["Leistungszeitraum", h.periodStart || h.periodEnd ? `${fmtDate(h.periodStart) || "…"} – ${fmtDate(h.periodEnd) || "…"}` : null],
       ["Zahlungsbedingungen", dash(h.paymentTerms)],
-      ["Profil", dash(h.specId)],
+      ["Profil", h.specId ? `${esc(h.profileName)}<div class="line-sub mono">${esc(h.specId)}</div>` : "–"],
       ["Prozess", dash(h.processType)],
     ];
     el.docKv.innerHTML = rows.map(([k, v]) => kvRow(k, v)).join("");
@@ -440,7 +547,9 @@
     el.valCount.textContent = msgs.length;
     el.valCount.className = "pill " + (errs ? "" : "ok");
     if (!msgs.length) {
-      el.validation.innerHTML = `<div class="val-empty">${v.error ? esc(v.error) : "✓ Keine Regelverstöße gefunden."}</div>`;
+      el.validation.innerHTML = `<div class="val-empty">${v.error ? esc(v.error)
+        : v.scenario ? "✓ Keine Regelverstöße gefunden."
+        : "Keine Regelprüfung durchgeführt – für dieses Profil gibt es kein Prüfszenario (siehe Hinweis oben)."}</div>`;
       return;
     }
     const groups = [
@@ -459,11 +568,12 @@
           <div class="val-item-head">
             <span class="val-code">${dash(m.code)}</span>
             <span class="val-name">${esc(shortText(m.text))}</span>
-            <span class="val-loc">${dash(m.pos)}</span>
+            <span class="val-loc">${m.line ? `Zeile ${esc(m.line)}` : dash(m.pos)}</span>
           </div>
           <div class="val-detail">
             <div>${esc(m.text || "")}</div>
             ${m.path ? `<div class="val-path">Pfad: <code>${esc(m.path)}</code></div>` : ""}
+            ${m.line ? `<button class="btn small val-goto" data-line="${esc(m.line)}">Zur Stelle im XML (Zeile ${esc(m.line)}${m.column ? `, Spalte ${esc(m.column)}` : ""}) →</button>` : ""}
             ${ruleInfo(m)}
           </div>
         </div>`).join("")}
@@ -507,6 +617,29 @@
     return s;
   }
 
+  // Hervorgehobenes HTML in Zeilen teilen. Spans (Tags, Kommentare) können über Zeilenumbrüche
+  // reichen: am Zeilenende schließen und in der nächsten Zeile wieder öffnen.
+  function splitLines(html) {
+    const out = [], stack = [];
+    // Zeilenenden wie der XML-Parser zählen (auch reines CR), damit die Zeilennummern vom Server passen
+    const re = /<span[^>]*>|<\/span>|\r\n?|\n/g;
+    let cur = "", last = 0, m;
+    while ((m = re.exec(html))) {
+      cur += html.slice(last, m.index);
+      last = re.lastIndex;
+      const t = m[0];
+      if (t[0] === "<") {
+        if (t[1] === "/") stack.pop(); else stack.push(t);
+        cur += t;
+      } else {
+        out.push(cur + "</span>".repeat(stack.length));
+        cur = stack.join("");
+      }
+    }
+    out.push(cur + html.slice(last));
+    return out;
+  }
+
   /* ------------------------------ Events ------------------------------- */
 
   el.btnBrowse.addEventListener("click", () => el.fileInput.click());
@@ -528,10 +661,13 @@
   document.addEventListener("dragover", (e) => e.preventDefault());
   document.addEventListener("drop", (e) => e.preventDefault());
 
-  $$(".tab-btn").forEach((b) => b.addEventListener("click", () => {
-    $$(".tab-btn").forEach((x) => x.classList.toggle("active", x === b));
-    $$(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === "tab-" + b.dataset.tab));
-  }));
+  $$(".tab-btn").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+
+  el.validation.addEventListener("click", (e) => {
+    const b = e.target.closest(".val-goto");
+    if (b) gotoLine(b.dataset.line);
+  });
+  $$(".btn-report-dl").forEach((b) => b.addEventListener("click", downloadReport));
 
   $$("[data-sev]").forEach((b) => b.addEventListener("click", () => {
     state.filter = b.dataset.sev;
