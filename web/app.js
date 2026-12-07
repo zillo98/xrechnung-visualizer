@@ -103,6 +103,19 @@
 
   const dash = (v) => (v == null || v === "" ? "–" : esc(v));
 
+  // Umsatzsteuerkategorie (BT-118/BT-151), Codeliste UNCL 5305 in der EN-16931-Auswahl
+  const VAT_CAT_LABELS = {
+    S: "Normalsatz / ermäßigter Satz", Z: "Nullsatz", E: "Steuerbefreit",
+    AE: "Umkehrung der Steuerschuldnerschaft (Reverse Charge)", K: "Innergemeinschaftliche Lieferung",
+    G: "Steuerfreie Ausfuhr", O: "Nicht steuerbar", L: "Kanarische Inseln (IGIC)", M: "Ceuta und Melilla (IPSI)",
+  };
+  function vatCat(code) {
+    if (code == null || code === "") return "–";
+    const label = Object.hasOwn(VAT_CAT_LABELS, code) ? VAT_CAT_LABELS[code] : null;
+    return `<span class="vat-cat"${label ? ` title="${esc(label)}"` : ""}>${esc(code)}</span>`;
+  }
+  const pct = (v) => (v == null || v === "" ? "–" : `${esc(v)} %`);
+
   // Links aus der Rechnung (z.B. BT-124) nur als http(s) zulassen – kein javascript:, data: usw.
   function safeUrl(u) {
     try {
@@ -480,7 +493,7 @@
     const cur = m.header?.currency;
     const rows = (m.vat || []).map((v) => {
       const main = `<tr>
-        <td><span class="vat-cat">${dash(v.category)}</span></td>
+        <td>${vatCat(v.category)}</td>
         <td class="r">${money(v.basis, cur)}</td>
         <td class="r">${v.rate != null ? esc(v.rate) + " %" : "–"}</td>
         <td class="r strong">${money(v.amount, cur)}</td></tr>`;
@@ -521,6 +534,8 @@
         <td class="r">${dash(l.qty)}</td>
         <td>${dash(l.unit)}</td>
         <td class="r">${money(l.price?.netPrice, cur)}</td>
+        <td>${vatCat(l.vatCategory)}</td>
+        <td class="r">${pct(l.vatRate)}</td>
         <td class="r strong">${money(l.netAmount, cur)}</td></tr>`;
 
       const subRows = (l.subLines || []).map((s) => {
@@ -534,10 +549,11 @@
           <td class="r">${dash(s.qty)}</td>
           <td></td>
           <td class="r">${money(s.netPrice, cur)}</td>
+          <td></td><td></td>
           <td class="r">${total}</td></tr>`;
       }).join("");
       return main + subRows;
-    }).join("") || `<tr><td colspan="6" class="line-sub">Keine Positionen</td></tr>`;
+    }).join("") || `<tr><td colspan="8" class="line-sub">Keine Positionen</td></tr>`;
   }
 
   function renderValidation(v) {
