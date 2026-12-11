@@ -21,9 +21,8 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
   herunterladbar (z. B. um ihn dem Rechnungssteller zurückzuschicken)
 - **Anlagen** (BG-24): eingebettete Dateien (BT-125, Base64) werden als Karte gelistet und
   über einen eigenen Endpunkt im Original-MIME geöffnet; externe Verweise (BT-124) als Link
-- **Unterpositionen** (CII `IncludedSubordinateTradeLineItem`): als eingerückte Zeilen
-  dargestellt; das semantische Modell der KoSIT-Visualisierung enthält sie nicht, sie werden
-  deshalb direkt aus dem Quelldokument gelesen (nicht EN-16931-konform, siehe unten)
+- **Unterpositionen** (UBL `SubInvoiceLine`, CII `IncludedSubordinateTradeLineItem`, ZUGFeRD
+  EXTENDED mit `ParentLineID`): als eingerückte Zeilen dargestellt, beliebig tief (siehe unten)
 - **Prüfbericht-Liste** mit Regel-Codes (BR-…, CII-…, PEPPOL-…), Filter nach Schweregrad
 - **Erklärungen zu Prüfmeldungen**: Unter jeder Originalmeldung steht eine kurze deutsche
   Erläuterung (`web/rule-explanations.js`). Sie ist **inoffiziell** und ersetzt die
@@ -39,14 +38,18 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
 
 ### Unterpositionen
 
-XRechnung/EN 16931 kennt keine Unterpositionen. Die CII-Syntax hat zwar
-`ram:IncludedSubordinateTradeLineItem`, das Regelwerk sagt aber
-**CII-SR-221 – „IncludedSubordinateTradeLineItem should not be present"** (Warnung, kein Fehler).
-UBL bietet dafür gar kein Gegenstück.
+Die EN 16931 und die XRechnung-CIUS kennen keine Unterpositionen. Es gibt sie in drei Formen; die
+App zeigt alle eingerückt unter der Hauptposition an:
 
-Die App zeigt sie trotzdem an — eingerückt unter der Hauptposition, mit Menge und
-Einzelpreis. Wichtig: In CII tragen nur die Hauptpositionen einen `LineTotalAmount`;
-die Beträge der Unterpositionen fließen **nicht** in BT-106 (Summe der Positionen) ein.
+| Form | Herkunft | Anzeige |
+|---|---|---|
+| UBL `cac:SubInvoiceLine` | XRechnung Extension (BG-DEX-01) | aus dem semantischen Modell der KoSIT, beliebig tief |
+| CII `ram:ParentLineID` | ZUGFeRD/Factur-X EXTENDED (BT-X-304) | normale Positionen, die App ordnet sie ihrer Hauptposition zu und kennzeichnet Zwischensummen (`GROUP`) und reine Informationszeilen (`INFORMATION`) |
+| CII `ram:IncludedSubordinateTradeLineItem` | nur in der CII-Syntax | direkt aus dem Quelldokument; das Regelwerk meldet **CII-SR-221** (Warnung, kein Fehler) |
+
+In der dritten Form tragen nur die Hauptpositionen einen `LineTotalAmount`. Die App berechnet den
+Betrag der Unterposition dann aus Menge und Preis und schreibt „berechnet“ dazu; er fließt **nicht**
+in BT-106 (Summe der Positionen) ein.
 
 ### Grenzen bei ZUGFeRD
 

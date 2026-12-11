@@ -96,12 +96,13 @@
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-  function money(v, cur) {
+  // digits: höchste Zahl an Nachkommastellen (Einzelpreise dürfen mehr als zwei haben)
+  function money(v, cur, digits = 2) {
     if (v == null || v === "") return "–";
     const n = Number(String(v).replace(",", "."));
     if (!isFinite(n)) return esc(v);
     try {
-      return new Intl.NumberFormat("de-DE", { style: "currency", currency: cur || "EUR", minimumFractionDigits: 2 }).format(n);
+      return new Intl.NumberFormat("de-DE", { style: "currency", currency: cur || "EUR", minimumFractionDigits: 2, maximumFractionDigits: digits }).format(n);
     } catch { return n.toFixed(2) + " " + esc(cur); }
   }
 
@@ -440,6 +441,8 @@
       ["Währung", dash(h.currency)],
       ["Leitweg-ID / Buyer Reference", dash(h.buyerReference)],
       ["Bestellnummer", dash(h.orderRef)],
+      ["Bezug auf Rechnung", (h.precedingInvoices || []).map((p) =>
+        esc(p.number) + (p.date ? ` vom ${fmtDate(p.date)}` : "")).join("<br>")],
       ["Vertragsnummer", dash(h.contractRef)],
       ["Projekt", dash(h.projectRef)],
       ["Leistungsdatum", fmtDate(h.deliveryDate)],
@@ -542,36 +545,70 @@
     const lines = m.lines || [];
     const subCount = m.subLineCount || 0;
     el.lineCount.textContent = subCount ? `${lines.length} + ${subCount} Unterpos.` : lines.length;
-    el.linesTable.innerHTML = lines.map((l) => {
-      const name = l.item?.name || l.objectId || "–";
-      const desc = l.item?.description ? `<div class="line-sub">${esc(l.item.description)}</div>` : "";
-      const id = l.item?.sellerId ? `<div class="line-sub mono">Art.-Nr. ${esc(l.item.sellerId)}</div>` : "";
-      const main = `<tr>
+    el.linesTable.innerHTML = lines.map((l) => lineRows(l, cur, 0)).join("")
+      || `<tr><td colspan="8" class="line-sub">Keine Positionen</td></tr>`;
+  }
+
+  const toNum = (v) => (v == null || v === "" ? NaN : Number(String(v).replace(",", ".")));
+
+  // Art der Position bei ZUGFeRD/Factur-X EXTENDED (BT-X-8); DETAIL ist der Normalfall
+  const LINE_TYPE_LABELS = { GROUP: "Zwischensumme", INFORMATION: "nur Information" };
+
+  // Zeile einer Position, gefolgt von ihren Unterpositionen (beliebig tief)
+  function lineRows(l, cur, depth) {
+    const it = l.item || {}, sub = depth > 0;
+    const info = (html, cls = "") => `<div class="line-sub${cls}">${html}</div>`;
+    const type = Object.hasOwn(LINE_TYPE_LABELS, l.lineType) ? LINE_TYPE_LABELS[l.lineType] : null;
+    const details = [
+      type ? info(esc(type)) : "",
+      it.description ? info(esc(it.description)) : "",
+      it.sellerId ? info(`Art.-Nr. ${esc(it.sellerId)}`, " mono") : "",
+      l.periodStart || l.periodEnd
+        ? info(`Leistungszeitraum: ${fmtDate(l.periodStart) || "…"} – ${fmtDate(l.periodEnd) || "…"}`) : "",
+      ...(l.allowances || []).map((a) => info(lineAdjustment("Rabatt", "−", a, cur))),
+      ...(l.charges || []).map((a) => info(lineAdjustment("Zuschlag", "+", a, cur))),
+    ].join("");
+
+    let amount = money(l.netAmount, cur);
+    if (sub && l.netAmount == null) {
+      // CII-Unterpositionen tragen keinen Betrag: aus Menge und Preis berechnen
+      const base = toNum(l.price?.baseQty);
+      const total = toNum(l.qty) * toNum(l.price?.netPrice) / (base > 0 ? base : 1);
+      if (isFinite(total)) amount = money(total, cur) + info("berechnet");
+    }
+    // Einrückung je Ebene, begrenzt, damit die Bezeichnung lesbar bleibt
+    const indent = sub ? ` style="padding-left:${8 + 14 * Math.min(depth, 6)}px"` : "";
+    const name = it.name || l.objectId || (sub ? "Unterposition" : "–");
+    return `<tr${sub ? ' class="sub-row"' : ""}>
         <td class="mono">${dash(l.id)}</td>
-        <td class="line-name"><div>${esc(name)}</div>${desc}${id}</td>
+        <td class="line-name"${indent}><div>${sub ? '<span class="sub-arrow">↳</span>' : ""}${esc(name)}</div>${details}</td>
         <td class="r">${dash(l.qty)}</td>
         <td>${dash(l.unit)}</td>
-        <td class="r">${money(l.price?.netPrice, cur)}</td>
+        <td class="r">${priceCell(l, cur)}</td>
         <td>${vatCat(l.vatCategory)}</td>
         <td class="r">${pct(l.vatRate)}</td>
-        <td class="r strong">${money(l.netAmount, cur)}</td></tr>`;
+        <td class="r${sub ? "" : " strong"}">${amount}</td></tr>`
+      + (l.subLines || []).map((s) => lineRows(s, cur, depth + 1)).join("");
+  }
 
-      const subRows = (l.subLines || []).map((s) => {
-        const q = s.qty != null ? Number(String(s.qty).replace(",", ".")) : null;
-        const p = s.netPrice != null ? Number(String(s.netPrice).replace(",", ".")) : null;
-        const total = (q != null && p != null && isFinite(q) && isFinite(p)) ? money(String(q * p), cur) : "–";
-        const sd = s.description ? `<div class="line-sub">${esc(s.description)}</div>` : "";
-        return `<tr class="sub-row">
-          <td class="mono">${dash(s.id)}</td>
-          <td class="line-name"><span class="sub-arrow">↳</span>${esc(s.name || "Unterposition")}${sd}</td>
-          <td class="r">${dash(s.qty)}</td>
-          <td></td>
-          <td class="r">${money(s.netPrice, cur)}</td>
-          <td></td><td></td>
-          <td class="r">${total}</td></tr>`;
-      }).join("");
-      return main + subRows;
-    }).join("") || `<tr><td colspan="8" class="line-sub">Keine Positionen</td></tr>`;
+  // Nettopreis, dazu Preisbasismenge (BT-149, z. B. "je 100 H87") und Preisnachlass (BT-147/BT-148)
+  function priceCell(l, cur) {
+    const p = l.price || {};
+    let html = money(p.netPrice, cur, 6);
+    const base = toNum(p.baseQty);
+    if (isFinite(base) && base !== 1) html += `<div class="line-sub">je ${esc(p.baseQty)} ${esc(p.baseUnit || l.unit || "")}</div>`;
+    if (toNum(p.discount)) {
+      html += `<div class="line-sub">${p.grossPrice ? `Listenpreis ${money(p.grossPrice, cur, 6)}, ` : ""}Nachlass ${money(p.discount, cur, 6)}</div>`;
+    }
+    return html;
+  }
+
+  // Rabatt oder Zuschlag einer Position (BG-27/BG-28)
+  function lineAdjustment(kind, sign, a, cur) {
+    const reason = a.reason || a.reasonCode;
+    const calc = a.percentage != null
+      ? ` (${esc(a.percentage)} %${a.baseAmount != null ? ` von ${money(a.baseAmount, cur)}` : ""})` : "";
+    return `${kind}${reason ? `: ${esc(reason)}` : ""}${calc} ${sign}${money(a.amount, cur)}`;
   }
 
   function renderValidation(v) {

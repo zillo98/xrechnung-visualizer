@@ -822,7 +822,11 @@ public class XRechnungViewer {
         h.put("buyerReference", txt(inv, "Buyer_reference"));
         h.put("paymentTerms", txt(inv, "Payment_terms"));
         h.put("dueDate", txt(inv, "Payment_due_date"));
-        h.put("deliveryDate", txt(inv, "Actual_delivery_date"));
+        // BT-72 liegt im semantischen Modell unter BG-13, nicht auf oberster Ebene
+        for (Element d : kids(inv, "DELIVERY_INFORMATION")) {
+            h.put("deliveryDate", txt(d, "Actual_delivery_date"));
+            if (h.get("deliveryDate") != null) break;
+        }
         h.put("orderRef", txt(inv, "Purchase_order_reference"));
         h.put("contractRef", txt(inv, "Contract_reference"));
         h.put("projectRef", txt(inv, "Project_reference"));
@@ -848,6 +852,15 @@ public class XRechnungViewer {
             if (note.get("text") != null) notes.add(note);
         }
         h.put("notes", notes);
+        // Vorausgegangene Rechnungen (BG-3), z. B. bei Korrektur oder Schlussrechnung
+        List<Object> preceding = new ArrayList<>();
+        for (Element p : kids(inv, "PRECEDING_INVOICE_REFERENCE")) {
+            Map<String, Object> pr = new LinkedHashMap<>();
+            pr.put("number", txt(p, "Preceding_Invoice_reference"));
+            pr.put("date", txt(p, "Preceding_Invoice_issue_date"));
+            if (pr.get("number") != null) preceding.add(pr);
+        }
+        h.put("precedingInvoices", preceding);
         m.put("header", h);
 
         m.put("seller", party(first(inv, "SELLER"), "Seller"));
@@ -930,8 +943,12 @@ public class XRechnungViewer {
         List<Object> lines = new ArrayList<>();
         for (Element l : kids(inv, "INVOICE_LINE")) lines.add(line(l));
 
-        // Unterpositionen: Das semantische Modell kennt sie nicht (KoSIT-Mapper ignoriert
-        // IncludedSubordinateTradeLineItem), daher direkt aus dem Quelldokument lesen.
+        // Unterpositionen gibt es in drei Formen:
+        //  - UBL SubInvoiceLine (XRechnung Extension): im semantischen Modell enthalten, siehe line()
+        //  - CII IncludedSubordinateTradeLineItem: der KoSIT-Mapper ignoriert sie, daher hier
+        //    direkt aus dem Quelldokument
+        //  - CII ParentLineID (ZUGFeRD/Factur-X EXTENDED): im Modell stehen sie als normale
+        //    Positionen, nestByParent() stellt die Zuordnung wieder her
         Map<String, Element> srcById = new LinkedHashMap<>();
         if (srcDoc != null) {
             for (Element e : all(srcDoc.getDocumentElement(), "IncludedSupplyChainTradeLineItem")) {
@@ -940,7 +957,6 @@ public class XRechnungViewer {
                 if (id != null) srcById.put(id.trim(), e);
             }
         }
-        int subCount = 0;
         for (Object o : lines) {
             @SuppressWarnings("unchecked")
             Map<String, Object> lm = (Map<String, Object>) o;
@@ -954,23 +970,35 @@ public class XRechnungViewer {
                 Element prod = first(s, "SpecifiedReferencedProduct");
                 if (prod == null) prod = first(s, "ApplicableTradeProduct");
                 if (prod != null) {
-                    sub.put("name", txt(prod, "Name"));
-                    sub.put("description", txt(prod, "Description"));
-                    sub.put("sellerId", txt(prod, "SellerAssignedID"));
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("name", txt(prod, "Name"));
+                    item.put("description", txt(prod, "Description"));
+                    item.put("sellerId", txt(prod, "SellerAssignedID"));
+                    sub.put("item", item);
                 }
-                Element del = first(s, "SpecifiedSubordinateLineTradeDelivery");
-                if (del != null) sub.put("qty", txt(del, "ProductUnitQuantity"));
-                Element agr = first(s, "SpecifiedSubordinateLineTradeAgreement");
-                if (agr != null) {
-                    Element pr = first(agr, "NetPriceProductTradePrice");
-                    if (pr != null) sub.put("netPrice", txt(pr, "ChargeAmount"));
+                Element qty = first(first(s, "SpecifiedSubordinateLineTradeDelivery"), "ProductUnitQuantity");
+                if (qty != null) {
+                    sub.put("qty", qty.getTextContent().trim());
+                    if (qty.hasAttribute("unitCode")) sub.put("unit", qty.getAttribute("unitCode"));
+                }
+                Element pr = first(first(s, "SpecifiedSubordinateLineTradeAgreement"), "NetPriceProductTradePrice");
+                if (pr != null) {
+                    Map<String, Object> price = new LinkedHashMap<>();
+                    price.put("netPrice", txt(pr, "ChargeAmount"));
+                    Element bq = first(pr, "BasisQuantity");
+                    if (bq != null) {
+                        price.put("baseQty", bq.getTextContent().trim());
+                        if (bq.hasAttribute("unitCode")) price.put("baseUnit", bq.getAttribute("unitCode"));
+                    }
+                    sub.put("price", price);
                 }
                 sub.values().removeIf(Objects::isNull);
-                if (!sub.isEmpty()) { subs.add(sub); subCount++; }
+                if (!sub.isEmpty()) subs.add(sub);
             }
             if (!subs.isEmpty()) lm.put("subLines", subs);
         }
-        m.put("subLineCount", subCount);
+        lines = nestByParent(lines, srcById);
+        m.put("subLineCount", countSubLines(lines));
         m.put("lines", lines);
 
         // Anlagen / Zusatzdokumente (BG-24)
@@ -1018,7 +1046,8 @@ public class XRechnungViewer {
         o.put("taxId", txt(p, prefix + "_tax_registration_identifier"));
         o.put("legalInfo", txt(p, prefix + "_additional_legal_information"));
         o.put("electronicAddress", txt(p, prefix + "_electronic_address"));
-        o.put("address", address(p, prefix));
+        // Anschrift (BG-5/BG-8) ist im semantischen Modell eine eigene Gruppe
+        o.put("address", address(first(p, prefix.toUpperCase(Locale.ROOT) + "_POSTAL_ADDRESS"), prefix));
         Element ct = first(p, prefix.toUpperCase() + "_CONTACT");
         if (ct == null) ct = first(p, "SELLER_CONTACT");
         if (ct == null) ct = first(p, "BUYER_CONTACT");
@@ -1098,10 +1127,65 @@ public class XRechnungViewer {
             i.put("origin", txt(it, "Item_country_of_origin"));
             o.put("item", i);
         }
+        Element per = first(l, "INVOICE_LINE_PERIOD");
+        if (per != null) {
+            o.put("periodStart", txt(per, "Invoice_line_period_start_date"));
+            o.put("periodEnd", txt(per, "Invoice_line_period_end_date"));
+        }
         o.put("allowances", adjustments(l, "INVOICE_LINE_ALLOWANCES", "Invoice_line_allowance_"));
         o.put("charges", adjustments(l, "INVOICE_LINE_CHARGES", "Invoice_line_charge_"));
+        // Unterpositionen der XRechnung Extension (BG-DEX-01, nur UBL), beliebig tief
+        List<Object> subs = new ArrayList<>();
+        for (Element s : kids(l, "SUB_INVOICE_LINE")) subs.add(line(s));
+        if (!subs.isEmpty()) o.put("subLines", subs);
         o.keySet().removeIf(k -> o.get(k) == null);
         return o;
+    }
+
+    /**
+     * ZUGFeRD/Factur-X EXTENDED: Positionen mit ParentLineID (BT-X-304) ihrer Hauptposition
+     * unterordnen. Es geht keine Position verloren: bei unbekannter Hauptposition, doppelter ID
+     * oder zyklischem Verweis bleibt sie auf oberster Ebene.
+     */
+    @SuppressWarnings("unchecked")
+    static List<Object> nestByParent(List<Object> lines, Map<String, Element> srcById) {
+        Map<String, Map<String, Object>> byId = new LinkedHashMap<>();
+        Map<String, String> parentOf = new HashMap<>();
+        for (Object o : lines) {
+            Map<String, Object> lm = (Map<String, Object>) o;
+            String id = (String) lm.get("id");
+            Element src = id == null ? null : srcById.get(id);
+            if (src == null || byId.putIfAbsent(id, lm) != null) continue;
+            Element doc = first(src, "AssociatedDocumentLineDocument");
+            String type = txt(doc, "LineStatusReasonCode"); // DETAIL, GROUP oder INFORMATION (BT-X-8)
+            if (type != null) lm.put("lineType", type);
+            String parent = txt(doc, "ParentLineID");
+            if (parent != null) parentOf.put(id, parent);
+        }
+        if (parentOf.isEmpty()) return lines;
+        List<Object> roots = new ArrayList<>();
+        for (Object o : lines) {
+            Map<String, Object> lm = (Map<String, Object>) o;
+            String id = (String) lm.get("id");
+            String parent = id != null && byId.get(id) == lm ? parentOf.get(id) : null;
+            Map<String, Object> parentLine = parent == null ? null : byId.get(parent);
+            if (parentLine == null || isCyclic(id, parentOf)) roots.add(lm);
+            else ((List<Object>) parentLine.computeIfAbsent("subLines", k -> new ArrayList<Object>())).add(lm);
+        }
+        return roots;
+    }
+
+    static boolean isCyclic(String id, Map<String, String> parentOf) {
+        Set<String> seen = new HashSet<>();
+        for (String p = id; p != null; p = parentOf.get(p)) if (!seen.add(p)) return true;
+        return false;
+    }
+
+    static int countSubLines(List<?> lines) {
+        int n = 0;
+        for (Object o : lines)
+            if (((Map<?, ?>) o).get("subLines") instanceof List<?> subs) n += subs.size() + countSubLines(subs);
+        return n;
     }
 
     /* ------------------------------ XML-Helfer -------------------------- */
@@ -1119,6 +1203,7 @@ public class XRechnungViewer {
     static List<Element> children(Element p, String name) { return kids(p, name); }
 
     static Element first(Element p, String name) {
+        if (p == null) return null;
         List<Element> k = kids(p, name);
         return k.isEmpty() ? null : k.get(0);
     }
