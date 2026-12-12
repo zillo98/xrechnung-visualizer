@@ -8,8 +8,9 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
 ## Funktionen
 
 - **Drag & Drop** von XRechnung-XML (CII `CrossIndustryInvoice`, UBL `Invoice`/`CreditNote`)
-- **Stapelprüfung**: mehrere Dateien oder ganze Ordner auf einmal prüfen, Ergebnisliste mit
-  CSV-Export (siehe [unten](#stapelprüfung))
+- **Stapelprüfung**: mehrere Dateien oder ganze Ordner auf einmal prüfen, Ergebnisliste zum
+  Sortieren und Filtern, häufigste Regelverstöße, Hinweis auf doppelte Rechnungen, CSV-Export und
+  alle Prüfberichte als ZIP (siehe [unten](#stapelprüfung))
 - **ZUGFeRD-/Factur-X-PDFs**: die eingebettete Rechnungs-XML wird aus dem PDF/A-3-Container
   gelesen und wie eine XML-Rechnung geprüft und dargestellt
 - **Validierung** mit dem KoSIT-Validator 1.6.3 gegen die offizielle
@@ -46,11 +47,35 @@ Fehler/Warnungen/Hinweise, Rechnungsnummer, Datum, Verkäufer, Profil, Betrag un
 Andere Dateien als `.xml` und `.pdf` werden übersprungen.
 
 - Ein Klick auf eine Zeile öffnet die Rechnung mit allen Details, „← Zur Liste“ führt zurück.
-  Dafür wird die Datei erneut geprüft; die Liste selbst hält nur die Zusammenfassung, damit
-  auch große Ordner den Browser-Speicher nicht füllen.
-- **CSV exportieren** speichert die Liste für Excel (Semikolon, Dezimalkomma, UTF-8). Texte aus
-  den Rechnungen, die mit `=`, `+`, `-` oder `@` beginnen, bekommen ein Hochkomma vorangestellt,
-  damit Excel sie nicht als Formel ausführt.
+  Dafür wird die Datei erneut geprüft. Die Liste selbst hält nur die Zusammenfassung, die
+  Regelcodes und den Prüfbericht (gleich beim Prüfen komprimiert), damit auch große Ordner den
+  Browser-Speicher nicht füllen.
+- **Sortieren und Filtern**: Ein Klick auf eine Spaltenüberschrift sortiert (aufsteigend,
+  absteigend, dann wieder Dateireihenfolge). Leere oder ungültige Werte und noch nicht geprüfte
+  Dateien stehen immer am Ende. Läuft die Prüfung noch, wird erst am Ende neu sortiert, damit die
+  Zeilen nicht unter dem Mauszeiger springen. Filter nach Ergebnis (konform, nicht konform, nicht
+  geprüft, nicht lesbar, doppelt) und eine Suche über Dateiname, Rechnungsnummer, Verkäufer und
+  Käufer lassen sich kombinieren.
+- **Häufigste Regelverstöße**: Über der Liste steht, welche Regeln in wie vielen Dateien und bei
+  wie vielen Verkäufern verletzt sind, zuerst die fünf häufigsten, auf Wunsch alle und auch die
+  Warnungen. Ein Klick auf eine Regel zeigt nur die Dateien mit diesem Verstoß. So fällt auf, ob
+  ein Lieferant immer denselben Fehler macht. Schemafehler erscheinen mit ihrem Code
+  (z. B. `cvc-complex-type.2.4.a`).
+- **Doppelte Rechnungen**: Haben zwei Dateien dieselbe Rechnungsnummer (BT-1) und denselben
+  Verkäufer (gleiche USt-IdNr. BT-31 oder gleicher Name BT-27), werden beide mit „doppelt“
+  markiert; der Tooltip nennt die anderen Dateien. Das ist ein Hinweis, keine Prüfregel: Auch
+  eine ZUGFeRD-PDF und die daraus gelesene XML derselben Rechnung gelten als doppelt.
+- **CSV exportieren** speichert die Liste für Excel (Semikolon, Dezimalkomma, UTF-8), mit den
+  verletzten Fehlerregeln und den Duplikaten je Datei. Texte aus den Rechnungen, die mit `=`, `+`,
+  `-` oder `@` beginnen, bekommen ein Hochkomma vorangestellt, damit Excel sie nicht als Formel
+  ausführt.
+- **Prüfberichte als ZIP** speichert den offiziellen HTML-Prüfbericht jeder Datei
+  (`<Dateiname>-pruefbericht.html`, Unterordner bleiben erhalten) und die Übersicht als
+  `uebersicht.csv`. Nicht lesbare Dateien haben keinen Bericht. Das ZIP entsteht im Browser,
+  ohne erneute Prüfung.
+- Ist ein Filter aktiv, enthalten **CSV und ZIP nur die angezeigten Zeilen**, in der angezeigten
+  Reihenfolge. So lassen sich z. B. nur die Berichte der nicht konformen Rechnungen eines
+  Lieferanten herunterladen.
 - Die Dateien bleiben im Browser und gehen nur an den lokalen Server.
 
 ![Stapelprüfung](docs/10-stapelpruefung.png)

@@ -384,3 +384,37 @@ footer {
 .b-verdict.err, .b-verdict.fail { background: var(--err-bg); color: var(--err); }
 .b-verdict.warn { background: var(--warn-bg); color: var(--warn); }
 .b-pdf { margin-left: 4px; font-size: 11.5px; color: var(--warn); }
+.b-dup { margin-left: 4px; padding: 0 7px; border-radius: 99px; font-size: 11.5px; font-weight: 600;
+  background: var(--warn-bg); color: var(--warn); cursor: help; }
+
+/* Filter, Suche, Sortierung */
+.batch-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; }
+.batch-filters { display: flex; gap: 6px; flex-wrap: wrap; }
+.batch-search { margin-left: auto; min-width: 240px; padding: 5px 12px; border: 1px solid var(--line);
+  border-radius: 99px; font: inherit; font-size: 13px; background: var(--card); color: var(--ink); }
+.batch-rule-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px 3px 12px; border-radius: 99px;
+  background: var(--accent-soft); color: var(--accent); font-size: 13px; }
+.batch-rule-chip[hidden] { display: none; }
+.batch-tbl td.b-res { max-width: none; }
+.b-chip-x { border: 0; background: none; color: inherit; cursor: pointer; font-size: 13px; padding: 0 4px; }
+.batch-tbl th[data-sort] { cursor: pointer; user-select: none; }
+.batch-tbl th[data-sort]:hover { color: var(--accent); }
+.batch-tbl th.sort-asc::after { content: " ▲"; font-size: 10px; }
+.batch-tbl th.sort-desc::after { content: " ▼"; font-size: 10px; }
+
+/* Häufigste Regelverstöße */
+#batch-rules-card { margin-bottom: 16px; }
+.br-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.br-head h3 { margin: 0 0 6px; }
+.br-opt { font-size: 13px; color: var(--ink-soft); cursor: pointer; }
+.br-tbl td { white-space: nowrap; }
+.br-tbl td.br-label { white-space: normal; max-width: 520px; color: var(--ink-soft); font-size: 13px; }
+/* lange Meldungen (z. B. Schemafehler mit Namensräumen) auf zwei Zeilen kürzen, voller Text im Tooltip */
+.br-tbl td.br-label > span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+.br-tbl tr.br-row { cursor: pointer; }
+.br-tbl tr.br-row:hover td { background: var(--accent-soft); }
+.br-tbl tr.br-row.active td { background: var(--accent-soft); font-weight: 600; }
+.br-code { font-family: var(--mono); font-size: 12.5px; font-weight: 600; }
+.br-code.sev-error { color: var(--err); }
+.br-code.sev-warning { color: var(--warn); }
+#batch-rules-more { margin-top: 10px; }

@@ -49,19 +49,51 @@
         <div id="batch-summary" class="batch-summary"></div>
       </div>
       <div class="batch-actions">
-        <button id="btn-batch-csv" class="btn small" title="Ergebnistabelle als CSV-Datei (Excel) speichern">CSV exportieren ↓</button>
+        <button id="btn-batch-csv" class="btn small" title="Angezeigte Zeilen als CSV-Datei (Excel) speichern, in der aktuellen Sortierung">CSV exportieren ↓</button>
+        <button id="btn-batch-zip" class="btn small" title="Prüfberichte der angezeigten Zeilen als ZIP speichern (mit Übersicht als CSV)">Prüfberichte als ZIP ↓</button>
         <button id="btn-batch-new" class="btn small">Neue Prüfung</button>
       </div>
     </div>
     <div id="batch-error" class="dz-error" hidden></div>
+
+    <!-- Häufigste Regelverstöße im Stapel -->
+    <div class="card" id="batch-rules-card" hidden>
+      <div class="br-head">
+        <h3>Häufigste Regelverstöße</h3>
+        <label class="br-opt"><input type="checkbox" id="batch-rules-warn"> Warnungen einbeziehen</label>
+      </div>
+      <p class="batch-note">Gezählt werden die Dateien, in denen die Regel verletzt ist. Klick auf eine Zeile zeigt nur diese Dateien.</p>
+      <div class="tbl-wrap">
+        <table class="tbl br-tbl" id="batch-rules">
+          <thead><tr>
+            <th>Regel</th><th>Meldung</th><th class="r">Dateien</th><th class="r">Verkäufer</th><th class="r" title="Meldungen insgesamt">Vorkommen</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <button class="btn small" id="batch-rules-more" hidden></button>
+    </div>
+
     <div class="card">
-      <p class="batch-note">Klick auf eine Zeile öffnet die Rechnung mit allen Details. Die Dateien bleiben nur im Browser und auf diesem Rechner.</p>
+      <div class="batch-toolbar">
+        <div class="batch-filters" id="batch-filters">
+          <button class="btn small active" data-bf="all">Alle</button>
+          <button class="btn small" data-bf="ok">konform</button>
+          <button class="btn small" data-bf="err">nicht konform</button>
+          <button class="btn small" data-bf="warn">nicht geprüft</button>
+          <button class="btn small" data-bf="fail">nicht lesbar</button>
+          <button class="btn small" data-bf="dup" title="Gleiche Rechnungsnummer vom gleichen Verkäufer (USt-IdNr. oder Name)">doppelt</button>
+        </div>
+        <span id="batch-rule-chip" class="batch-rule-chip" hidden></span>
+        <input type="search" id="batch-search" class="batch-search" placeholder="Suche: Datei, Rechnungsnr., Verkäufer…">
+      </div>
+      <p class="batch-note">Klick auf eine Zeile öffnet die Rechnung mit allen Details, Klick auf eine Spaltenüberschrift sortiert. Die Dateien bleiben nur im Browser und auf diesem Rechner.</p>
       <div class="tbl-wrap">
         <table class="tbl batch-tbl" id="batch-table">
           <thead><tr>
-            <th>Datei</th><th>Ergebnis</th><th class="r" title="Fehler / Warnungen / Hinweise">F / W / H</th>
-            <th>Rechnungsnr.</th><th>Datum</th><th>Verkäufer</th><th>Profil</th>
-            <th class="r">Zu zahlen</th><th>Fällig</th>
+            <th data-sort="path">Datei</th><th data-sort="verdict">Ergebnis</th><th class="r" data-sort="counts" title="Fehler / Warnungen / Hinweise">F / W / H</th>
+            <th data-sort="number">Rechnungsnr.</th><th data-sort="issueDate">Datum</th><th data-sort="seller">Verkäufer</th><th data-sort="profile">Profil</th>
+            <th class="r" data-sort="due">Zu zahlen</th><th data-sort="dueDate">Fällig</th>
           </tr></thead>
           <tbody></tbody>
         </table>

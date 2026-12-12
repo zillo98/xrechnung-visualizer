@@ -293,14 +293,7 @@
     const html = state.res?.validation?.reportHtml;
     if (!html) return;
     const base = (state.res.fileName || "rechnung").replace(/\.[^.]+$/, "");
-    const blob = new Blob(["<!DOCTYPE html>\n" + html], { type: "text/html;charset=utf-8" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `${base}-pruefbericht.html`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    saveBlob(new Blob(["<!DOCTYPE html>\n" + html], { type: "text/html;charset=utf-8" }), `${base}-pruefbericht.html`);
   }
 
   function showTab(name) {
@@ -776,8 +769,16 @@
   }
 
   async function startBatch(files, skipped) {
-    const batch = { items: files.map((f) => ({ ...f, status: "pending" })), skipped, cancelled: false, running: true };
+    const batch = {
+      items: files.map((f, idx) => ({ ...f, idx, status: "pending" })), skipped, cancelled: false, running: true,
+      view: { filter: "all", rule: null, query: "", sort: null },   // sort: { key, dir: 1 | -1 }
+      order: null,           // Indizes in sortierter Reihenfolge (null = Dateireihenfolge)
+      byNumber: new Map(),   // Rechnungsnummer -> geprüfte Einträge (Duplikaterkennung)
+      rules: new Map(),      // Regel -> { code, severity, label, files, count, sellers }
+      rulesAll: false, dirty: false,
+    };
     state.batch = batch;
+    resetBatchControls();
     el.dzError.hidden = true;
     el.dropzone.hidden = true;
     el.result.hidden = true;
@@ -789,20 +790,23 @@
         const it = batch.items[next++];
         it.status = "running";
         renderBatchRow(it);
-        await checkBatchItem(it);
+        await checkBatchItem(batch, it);
         if (batch.cancelled) return;
-        renderBatchRow(it);
-        renderBatchSummary();
+        batchChanged(batch, it);
       }
     };
     await Promise.all(Array.from({ length: BATCH_WORKERS }, worker));
     batch.running = false;
-    if (state.batch === batch) renderBatchSummary();
+    if (state.batch !== batch) return;
+    // Erst am Ende neu sortieren, damit die Zeilen während der Prüfung nicht unter dem Mauszeiger springen
+    if (batch.view.sort) sortBatch(batch);
+    renderBatch();
   }
 
-  // Eine Datei prüfen; aufbewahrt wird nur die Zusammenfassung (nicht XML/HTML), damit auch
-  // große Ordner den Browser-Speicher nicht füllen. Für die Details wird beim Öffnen neu geprüft.
-  async function checkBatchItem(it) {
+  // Eine Datei prüfen; aufbewahrt werden nur die Zusammenfassung, die Regelcodes und der Prüfbericht
+  // (komprimiert, für den ZIP-Download), nicht XML und Darstellung. So füllen auch große Ordner den
+  // Browser-Speicher nicht. Für die Details wird beim Öffnen neu geprüft.
+  async function checkBatchItem(batch, it) {
     if (it.file.size > MAX_BYTES) { it.status = "failed"; it.message = "Datei größer als 20 MB"; return; }
     try {
       const r = await fetch("/api/analyze?name=" + encodeURIComponent(it.file.name), {
@@ -819,33 +823,145 @@
         message: v.error ? v.error.split("\n")[0] : "",
         number: h.number, issueDate: h.issueDate, dueDate: h.dueDate, currency: h.currency,
         seller: m.seller?.name, buyer: m.buyer?.name, profile: h.profileName, scenario: v.scenario,
+        sellerVat: normVat(m.seller?.vatId), sellerKey: normName(m.seller?.name),
         due: t.due ?? t.grandTotal, format: res.format,
         pdfIssues: (res.pdfCheck?.checks || []).filter((c) => c.status !== "ok").length,
+        codes: collectCodes(batch, v.messages || []),
       });
+      if (v.reportHtml) it.report = await packReport(v.reportHtml);
     } catch (e) {
       it.status = "failed";
       it.message = e.message.split("\n")[0];
     }
   }
 
+  // Ein Eintrag ist fertig: Duplikate und Regelstatistik nachführen, Anzeige aktualisieren
+  function batchChanged(b, it) {
+    if (it.status === "done") { registerDuplicates(b, it); registerRules(b, it); }
+    if (isFiltered(b.view)) b.dirty = true;   // Zeile kann in den Filter hinein- oder herausfallen
+    else { renderBatchRow(it); (it.dups || []).forEach(renderBatchRow); }
+    renderBatchSummary();
+    scheduleBatchRender();
+  }
+
+  // Tabelle (bei aktivem Filter) und Regelstatistik höchstens alle 300 ms neu zeichnen
+  let batchTimer = 0;
+  function scheduleBatchRender() {
+    if (batchTimer) return;
+    batchTimer = setTimeout(() => {
+      batchTimer = 0;
+      const b = state.batch;
+      if (!b || el.batch.hidden) return;
+      if (b.dirty) renderBatchTable();
+      renderBatchRules();
+    }, 300);
+  }
+
   function showBatch() {
     el.result.hidden = true;
     el.dropzone.hidden = true;
     el.batch.hidden = false;
-    renderBatchSummary();
+    renderBatch();
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
+  function resetBatchControls() {
+    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === "all"));
+    $("#batch-search").value = "";
+    $("#batch-rules-warn").checked = false;
+    el.batchError.hidden = true;
+  }
+
   function renderBatch() {
-    el.batchTable.innerHTML = state.batch.items.map((it, i) => `<tr data-i="${i}"></tr>`).join("");
-    state.batch.items.forEach(renderBatchRow);
+    renderBatchTable();
     renderBatchSummary();
+    renderBatchRules();
+  }
+
+  /* Filter und Sortierung. state.batch.items wird nie umgeordnet (die Prüf-Worker laufen über den
+     Index); die Ansicht arbeitet mit einer eigenen Reihenfolge und data-i = ursprünglicher Index. */
+
+  function isFiltered(v) { return v.filter !== "all" || !!v.rule || !!v.query; }
+
+  function matchesView(it, v) {
+    if (v.filter === "fail") { if (it.status !== "failed") return false; }
+    else if (v.filter === "dup") { if (!it.dups?.length) return false; }
+    else if (v.filter !== "all" && (it.status !== "done" || it.cls !== v.filter)) return false;
+    if (v.rule && !it.codes?.some((c) => c.code === v.rule)) return false;
+    if (v.query) {
+      const hay = [it.path, it.number, it.seller, it.buyer].filter(Boolean).join(" ").toLowerCase();
+      if (!hay.includes(v.query)) return false;
+    }
+    return true;
+  }
+
+  function visibleItems(b) {
+    const list = b.order ? b.order.map((i) => b.items[i]) : b.items;
+    return list.filter((it) => matchesView(it, b.view));
+  }
+
+  const VERDICT_RANK = { err: 0, warn: 1, ok: 2 };
+  const isoDate = (d) => (/^\d{4}-\d{2}-\d{2}/.test(d || "") ? d : null);   // ungültige Daten ans Ende
+  const SORT_KEYS = {
+    path: (it) => it.path,
+    verdict: (it) => (it.status === "failed" ? -1 : VERDICT_RANK[it.cls]),
+    counts: (it) => (it.status === "done" ? [it.errors, it.warnings, it.infos] : null),
+    number: (it) => it.number, issueDate: (it) => isoDate(it.issueDate),
+    seller: (it) => it.seller, profile: (it) => it.profile,
+    due: (it) => { const n = Number(it.due); return it.due == null || it.due === "" || !Number.isFinite(n) ? null : n; },
+    dueDate: (it) => isoDate(it.dueDate),
+  };
+
+  function cmpVal(a, b) {
+    if (Array.isArray(a)) {
+      for (let k = 0; k < a.length; k++) { const c = cmpVal(a[k], b[k]); if (c) return c; }
+      return 0;
+    }
+    if (typeof a === "number" && typeof b === "number") return a - b;
+    return String(a).localeCompare(String(b), "de", { numeric: true, sensitivity: "base" });
+  }
+
+  // Noch nicht geprüfte Dateien und leere Werte stehen in beiden Richtungen am Ende
+  function sortBatch(b) {
+    const s = b.view.sort;
+    if (!s) { b.order = null; return; }
+    const pending = (it) => (it.status === "done" || it.status === "failed" ? 0 : 1);
+    b.order = b.items
+      .map((it) => {
+        const v = SORT_KEYS[s.key](it);
+        return { it, v: v === "" || v === undefined ? null : v };
+      })
+      .sort((x, y) => pending(x.it) - pending(y.it)
+        || (x.v === null) - (y.v === null)
+        || (x.v === null ? 0 : s.dir * cmpVal(x.v, y.v))
+        || x.it.idx - y.it.idx)
+      .map((x) => x.it.idx);
+  }
+
+  function renderBatchTable() {
+    const b = state.batch;
+    if (!b) return;
+    b.dirty = false;
+    const list = visibleItems(b);
+    el.batchTable.innerHTML = list.length
+      ? list.map((it) => `<tr data-i="${it.idx}"></tr>`).join("")
+      : `<tr><td colspan="9" class="b-wait">Keine Dateien für diesen Filter.</td></tr>`;
+    list.forEach(renderBatchRow);
+    $$("#batch-table th[data-sort]").forEach((th) => {
+      const on = b.view.sort?.key === th.dataset.sort;
+      th.classList.toggle("sort-asc", on && b.view.sort.dir === 1);
+      th.classList.toggle("sort-desc", on && b.view.sort.dir === -1);
+    });
+    const chip = $("#batch-rule-chip");
+    chip.hidden = !b.view.rule;
+    if (b.view.rule) {
+      chip.innerHTML = `Regel <b>${esc(b.view.rule)}</b> <button class="b-chip-x" title="Regelfilter aufheben">✕</button>`;
+    }
   }
 
   function renderBatchRow(it) {
     if (!state.batch) return;
-    const i = state.batch.items.indexOf(it);
-    const tr = el.batchTable.querySelector(`tr[data-i="${i}"]`);
+    const tr = el.batchTable.querySelector(`tr[data-i="${it.idx}"]`);
     if (!tr) return;
     const name = `<td class="b-file" title="${esc(it.path)}">${esc(it.path)}</td>`;
     tr.className = it.status === "done" ? "b-row b-open" : "b-row";
@@ -855,9 +971,12 @@
       tr.innerHTML = `${name}<td><span class="b-verdict fail">nicht lesbar</span></td><td colspan="7" class="b-msg">${esc(it.message)}</td>`;
     } else {
       const counts = `${it.errors} / ${it.warnings} / ${it.infos}`;
+      const dup = it.dups?.length
+        ? `<span class="b-dup" title="${esc("Gleiche Rechnungsnummer und gleicher Verkäufer wie:\n" + it.dups.map((d) => d.path).join("\n"))}">doppelt</span>`
+        : "";
       tr.innerHTML = `${name}
-        <td><span class="b-verdict ${it.cls}" title="${esc(it.scenario || it.message || "")}">${esc(it.verdict)}</span>
-          ${it.pdfIssues ? `<span class="b-pdf" title="Auffälligkeiten im PDF-Container">PDF: ${it.pdfIssues}</span>` : ""}</td>
+        <td class="b-res"><span class="b-verdict ${it.cls}" title="${esc(it.scenario || it.message || "")}">${esc(it.verdict)}</span>
+          ${it.pdfIssues ? `<span class="b-pdf" title="Auffälligkeiten im PDF-Container">PDF: ${it.pdfIssues}</span>` : ""}${dup}</td>
         <td class="r">${counts}</td>
         <td title="${esc(it.number || "")}">${esc(it.number || "–")}</td>
         <td title="${esc(plainDate(it.issueDate) || "")}">${fmtDate(it.issueDate) || "–"}</td>
@@ -879,13 +998,91 @@
     ];
     const failed = count((it) => it.status === "failed");
     if (failed) parts.push(`<span class="b-sum fail">${failed} nicht lesbar</span>`);
+    const dups = count((it) => it.dups?.length);
+    if (dups) parts.push(`<span class="b-sum warn" title="Gleiche Rechnungsnummer vom gleichen Verkäufer">${dups} doppelt</span>`);
     if (b.skipped) parts.push(`${b.skipped} übersprungen (kein XML/PDF)`);
+    if (isFiltered(b.view)) parts.push(`<b>${visibleItems(b).length} angezeigt</b> (Exporte enthalten nur diese)`);
     const progress = b.running ? `<span class="b-progress">Prüfe ${done.length} von ${b.items.length}…</span>` : "";
     el.batchSummary.innerHTML = parts.join(" · ") + progress;
   }
 
-  // CSV für Excel (deutsch): Semikolon, Dezimalkomma, UTF-8 mit BOM. Textfelder, die mit
-  // = + - @ beginnen, bekommen ein Hochkomma vorangestellt (keine Formeln aus fremden Rechnungen).
+  /* Doppelte Rechnungen: gleiche Rechnungsnummer (BT-1) und gleicher Verkäufer, erkannt an der
+     USt-IdNr. (BT-31) oder am Namen (BT-27). Hinweis, keine Prüfregel. */
+
+  const normVat = (s) => (s ? String(s).replace(/\s+/g, "").toUpperCase() : "");
+  const normName = (s) => (s ? String(s).replace(/\s+/g, " ").trim().toLowerCase() : "");
+
+  function registerDuplicates(b, it) {
+    const num = (it.number || "").replace(/\s+/g, " ").trim();
+    if (!num) return;
+    const same = b.byNumber.get(num) || [];
+    for (const o of same) {
+      const sameSeller = (it.sellerVat && it.sellerVat === o.sellerVat) || (it.sellerKey && it.sellerKey === o.sellerKey);
+      if (!sameSeller) continue;
+      (o.dups ||= []).push(it);
+      (it.dups ||= []).push(o);
+    }
+    same.push(it);
+    b.byNumber.set(num, same);
+  }
+
+  /* Häufigste Regelverstöße im Stapel. Schemafehler haben Codes wie cvc-complex-type.2.4.a;
+     Meldungen ganz ohne Code werden nach ihrem Text gruppiert. */
+
+  // Regelcodes einer Datei (je Code einmal, mit Anzahl); den Meldungstext hält nur die Statistik
+  function collectCodes(b, messages) {
+    const codes = new Map();
+    for (const msg of messages) {
+      if (msg.severity !== "error" && msg.severity !== "warning") continue;
+      const text = shortText(msg.text).replace(/\s+/g, " ").trim();
+      const key = msg.code || text.slice(0, 80) || "(ohne Code)";
+      const c = codes.get(key);
+      if (c) { c.count++; continue; }
+      codes.set(key, { code: key, severity: msg.severity, count: 1 });
+      if (!b.rules.has(key)) {
+        b.rules.set(key, { code: key, severity: msg.severity, label: text, files: 0, count: 0, sellers: new Set() });
+      }
+    }
+    return [...codes.values()];
+  }
+
+  function registerRules(b, it) {
+    for (const c of it.codes || []) {
+      const r = b.rules.get(c.code);
+      if (!r) continue;
+      r.files++;
+      r.count += c.count;
+      r.sellers.add(it.seller || it.sellerVat || "(unbekannt)");
+    }
+  }
+
+  const RULES_TOP = 5;
+  function renderBatchRules() {
+    const b = state.batch;
+    const card = $("#batch-rules-card");
+    if (!b || !b.rules.size) { card.hidden = true; return; }
+    card.hidden = false;
+    const withWarn = $("#batch-rules-warn").checked;
+    const list = [...b.rules.values()]
+      .filter((r) => r.files && (r.severity === "error" || withWarn))
+      .sort((x, y) => y.files - x.files || y.count - x.count || x.code.localeCompare(y.code, "de", { numeric: true }));
+    const shown = b.rulesAll ? list : list.slice(0, RULES_TOP);
+    $("#batch-rules tbody").innerHTML = shown.length ? shown.map((r) => {
+      const sellers = [...r.sellers].sort((x, y) => x.localeCompare(y, "de"));
+      return `<tr class="br-row${b.view.rule === r.code ? " active" : ""}" data-rule="${esc(r.code)}">
+        <td><span class="br-code sev-${r.severity}">${esc(r.code)}</span></td>
+        <td class="br-label" title="${esc(r.label)}"><span>${esc(r.label)}</span></td>
+        <td class="r">${r.files}</td>
+        <td class="r" title="${esc(sellers.join("\n"))}">${sellers.length}</td>
+        <td class="r">${r.count}</td></tr>`;
+    }).join("") : `<tr><td colspan="5" class="b-wait">Keine Fehler${withWarn ? " oder Warnungen" : ""} in den geprüften Dateien.</td></tr>`;
+    const more = $("#batch-rules-more");
+    more.hidden = list.length <= RULES_TOP;
+    more.textContent = b.rulesAll ? `Nur die ${RULES_TOP} häufigsten` : `Alle ${list.length} Regeln anzeigen`;
+  }
+
+  /* CSV für Excel (deutsch): Semikolon, Dezimalkomma, UTF-8 mit BOM. Textfelder, die mit
+     = + - @ beginnen, bekommen ein Hochkomma vorangestellt (keine Formeln aus fremden Rechnungen). */
   function csvText(v) {
     let s = v == null ? "" : String(v).replace(/\s+/g, " ").trim();   // Zeilenumbrüche aus dem XML
     if (/^[=+\-@]/.test(s)) s = "'" + s;
@@ -907,21 +1104,131 @@
     ["Zu zahlen", (it) => csvNum(it.due)], ["Währung", (it) => csvText(it.currency)],
     ["Fällig am", (it) => csvText(plainDate(it.dueDate))],
     ["PDF-Auffälligkeiten", (it) => it.pdfIssues ?? ""],
+    ["Fehlerregeln", (it) => csvText((it.codes || []).filter((c) => c.severity === "error").map((c) => c.code).join(", "))],
+    ["Doppelt mit", (it) => csvText((it.dups || []).map((d) => d.path).join(", "))],
     ["Meldung", (it) => csvText(it.message)],
   ];
+
+  // CSV der angezeigten Zeilen in der angezeigten Reihenfolge
+  function batchCsv(b) {
+    const rows = [CSV_COLS.map(([h]) => h).join(";")]
+      .concat(visibleItems(b).filter((it) => it.status === "done" || it.status === "failed")
+        .map((it) => CSV_COLS.map(([, f]) => f(it)).join(";")));
+    return "﻿" + rows.join("\r\n") + "\r\n";
+  }
+
+  function saveBlob(blob, name) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  const today = () => new Date().toISOString().slice(0, 10);
 
   function downloadBatchCsv() {
     const b = state.batch;
     if (!b) return;
-    const rows = [CSV_COLS.map(([h]) => h).join(";")]
-      .concat(b.items.filter((it) => it.status === "done" || it.status === "failed")
-        .map((it) => CSV_COLS.map(([, f]) => f(it)).join(";")));
-    const blob = new Blob(["﻿" + rows.join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `pruefung-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    saveBlob(new Blob([batchCsv(b)], { type: "text/csv;charset=utf-8" }), `pruefung-${today()}.csv`);
+  }
+
+  /* Prüfberichte als ZIP (ohne Bibliothek). Die Berichte werden schon beim Prüfen mit
+     CompressionStream("deflate-raw") gepackt; das ergibt direkt die Daten für ZIP-Methode 8. */
+
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+  function crc32(bytes) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  async function packReport(html) {
+    const bytes = new TextEncoder().encode("<!DOCTYPE html>\n" + html);
+    const crc = crc32(bytes);
+    if (typeof CompressionStream === "function") {
+      try {
+        const data = await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate-raw"))).blob();
+        return { data, crc, size: bytes.length, method: 8 };
+      } catch { /* unten unkomprimiert */ }
+    }
+    return { data: new Blob([bytes]), crc, size: bytes.length, method: 0 };
+  }
+
+  // entries: { name, data: Blob, crc, size, method }. Dateinamen in UTF-8 (Bit 11), kein ZIP64.
+  function zipBlob(entries) {
+    if (entries.length > 0xFFFF) throw new Error("Zu viele Dateien für ein ZIP (höchstens 65535).");
+    const enc = new TextEncoder();
+    const d = new Date();
+    const time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+    const date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    const local = [], central = [];
+    let offset = 0;
+    for (const e of entries) {
+      const name = enc.encode(e.name);
+      const csize = e.data.size;
+      const lh = new DataView(new ArrayBuffer(30));
+      lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
+      lh.setUint16(8, e.method, true); lh.setUint16(10, time, true); lh.setUint16(12, date, true);
+      lh.setUint32(14, e.crc, true); lh.setUint32(18, csize, true); lh.setUint32(22, e.size, true);
+      lh.setUint16(26, name.length, true);
+      local.push(lh.buffer, name, e.data);
+      const ch = new DataView(new ArrayBuffer(46));
+      ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true);
+      ch.setUint16(8, 0x0800, true); ch.setUint16(10, e.method, true); ch.setUint16(12, time, true);
+      ch.setUint16(14, date, true); ch.setUint32(16, e.crc, true); ch.setUint32(20, csize, true);
+      ch.setUint32(24, e.size, true); ch.setUint16(28, name.length, true); ch.setUint32(42, offset, true);
+      central.push(ch.buffer, name);
+      offset += 30 + name.length + csize;
+      if (offset > 0xFFFFFFFF) throw new Error("Das ZIP würde größer als 4 GB.");
+    }
+    const cdSize = central.reduce((s, p) => s + p.byteLength, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);
+    end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+    return new Blob([...local, ...central, end.buffer], { type: "application/zip" });
+  }
+
+  // Ordnerstruktur aus dem Pfad behalten, ohne "..", "." und leere Teile
+  function reportEntryName(path, used) {
+    const parts = path.split(/[\\/]+/).filter((p) => p && p !== "." && p !== "..");
+    const base = (parts.join("/") || "rechnung").replace(/\.[^./]+$/, "");
+    let name = `${base}-pruefbericht.html`;
+    for (let n = 2; used.has(name.toLowerCase()); n++) name = `${base}-pruefbericht-${n}.html`;
+    used.add(name.toLowerCase());
+    return name;
+  }
+
+  function downloadBatchZip() {
+    const b = state.batch;
+    if (!b) return;
+    el.batchError.hidden = true;
+    const items = visibleItems(b).filter((it) => it.report);
+    if (!items.length) {
+      el.batchError.hidden = false;
+      el.batchError.textContent = "Für die angezeigten Zeilen gibt es noch keine Prüfberichte.";
+      return;
+    }
+    try {
+      const used = new Set(["uebersicht.csv"]);
+      const entries = items.map((it) => ({ name: reportEntryName(it.path, used), ...it.report }));
+      const csv = new TextEncoder().encode(batchCsv(b));
+      entries.push({ name: "uebersicht.csv", data: new Blob([csv]), crc: crc32(csv), size: csv.length, method: 0 });
+      saveBlob(zipBlob(entries), `pruefberichte-${today()}.zip`);
+    } catch (e) {
+      el.batchError.hidden = false;
+      el.batchError.textContent = e.message;
+    }
   }
 
   /* ------------------------------ Events ------------------------------- */
@@ -964,7 +1271,52 @@
     if (it) analyzeBlob(it.file, it.file.name);
   });
   $("#btn-batch-csv").addEventListener("click", downloadBatchCsv);
+  $("#btn-batch-zip").addEventListener("click", downloadBatchZip);
   $("#btn-batch-new").addEventListener("click", resetToStart);
+
+  // Ergebnisfilter, Suche, Sortierung (Spaltenkopf: aufsteigend -> absteigend -> Dateireihenfolge)
+  $("#batch-filters").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-bf]");
+    const b = state.batch;
+    if (!btn || !b) return;
+    b.view.filter = btn.dataset.bf;
+    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x === btn));
+    renderBatch();
+  });
+  $("#batch-search").addEventListener("input", (e) => {
+    if (!state.batch) return;
+    state.batch.view.query = e.target.value.trim().toLowerCase();
+    renderBatchTable();
+    renderBatchSummary();
+  });
+  $$("#batch-table th[data-sort]").forEach((th) => th.addEventListener("click", () => {
+    const b = state.batch;
+    if (!b) return;
+    const s = b.view.sort, key = th.dataset.sort;
+    b.view.sort = s?.key !== key ? { key, dir: 1 } : s.dir === 1 ? { key, dir: -1 } : null;
+    sortBatch(b);
+    renderBatchTable();
+  }));
+
+  // Regelstatistik: Klick filtert die Tabelle auf die Dateien mit dieser Regel
+  $("#batch-rules tbody").addEventListener("click", (e) => {
+    const tr = e.target.closest("tr[data-rule]");
+    const b = state.batch;
+    if (!tr || !b) return;
+    b.view.rule = b.view.rule === tr.dataset.rule ? null : tr.dataset.rule;
+    renderBatch();
+  });
+  $("#batch-rule-chip").addEventListener("click", (e) => {
+    if (!e.target.closest(".b-chip-x") || !state.batch) return;
+    state.batch.view.rule = null;
+    renderBatch();
+  });
+  $("#batch-rules-warn").addEventListener("change", renderBatchRules);
+  $("#batch-rules-more").addEventListener("click", () => {
+    if (!state.batch) return;
+    state.batch.rulesAll = !state.batch.rulesAll;
+    renderBatchRules();
+  });
 
   $$("[data-sev]").forEach((b) => b.addEventListener("click", () => {
     state.filter = b.dataset.sev;
