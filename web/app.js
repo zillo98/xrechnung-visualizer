@@ -18,9 +18,12 @@
     officialFrame: $("#official-frame"), reportFrame: $("#report-frame"),
     xmlView: $("#xml-view"), xmlMeta: $("#xml-meta"),
     profileNote: $("#profile-note"), pdfCard: $("#pdf-card"), pdfChecks: $("#pdf-checks"), pdfCount: $("#pdf-count"),
+    folderInput: $("#folder-input"), btnFolder: $("#btn-folder"),
+    batch: $("#batch"), batchSummary: $("#batch-summary"), batchTable: $("#batch-table tbody"), batchError: $("#batch-error"),
   };
 
-  let state = { raw: "", name: "", res: null, filter: "all" };
+  // batch: laufende/letzte Stapelprüfung (null = Einzelansicht ohne Liste)
+  let state = { raw: "", name: "", res: null, filter: "all", batch: null };
 
   // Rechnungsart (BT-3), Codeliste UNTDID 1001. Die ersten acht sind die in XRechnung
   // zulässigen Codes (BR-DE-17), die übrigen kommen in EN-16931-/ZUGFeRD-Rechnungen vor.
@@ -106,13 +109,15 @@
     } catch { return n.toFixed(2) + " " + esc(cur); }
   }
 
-  function fmtDate(v) {
+  // Datum als TT.MM.JJJJ (unverändert, wenn es kein erkennbares Datum ist); plainDate ohne HTML-Escaping
+  function plainDate(v) {
     if (!v) return null;
     const s = String(v).trim();
     if (/^\d{8}$/.test(s)) return `${s.slice(6, 8)}.${s.slice(4, 6)}.${s.slice(0, 4)}`;
     if (/^\d{4}-\d{2}-\d{2}/.test(s)) { const [y, m, d] = s.slice(0, 10).split("-"); return `${d}.${m}.${y}`; }
-    return esc(s);
+    return s;
   }
+  const fmtDate = (v) => { const d = plainDate(v); return d == null ? null : esc(d); };
 
   const dash = (v) => (v == null || v === "" ? "–" : esc(v));
 
@@ -173,9 +178,11 @@
   }
 
   function showError(msg) {
+    el.result.hidden = true;
+    // In der Stapelprüfung (Öffnen einer Zeile) in der Liste melden, sonst unter der Dropzone
+    if (state.batch) { showBatch(); el.batchError.hidden = false; el.batchError.textContent = msg; return; }
     el.dzError.hidden = false;
     el.dzError.textContent = msg;
-    el.result.hidden = true;
   }
 
   async function analyzeFile(file) {
@@ -202,6 +209,7 @@
       render(res);
       el.result.hidden = false;
       el.dropzone.hidden = true;
+      el.batch.hidden = true;
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) {
       showError(e.message);
@@ -212,8 +220,9 @@
 
   function setBusy(on) {
     el.btnBrowse.disabled = on;
-    el.btnBrowse.textContent = on ? "Prüfe…" : "Datei auswählen…";
-    if (on) el.dzError.hidden = true;
+    el.btnBrowse.textContent = on ? "Prüfe…" : "Dateien auswählen…";
+    el.btnFolder.disabled = on;
+    if (on) { el.dzError.hidden = true; el.batchError.hidden = true; }
   }
 
   /* ------------------------------ Render ------------------------------- */
@@ -325,16 +334,21 @@
   const CONFORM_TITLE = { XRECHNUNG: "Konform zur XRechnung 3.0.2", EXTENDED: "Konform zu ZUGFeRD/Factur-X EXTENDED",
     BASIC: "Konform zu ZUGFeRD/Factur-X BASIC" };
 
+  // Gesamturteil für Statusbanner und Stapelliste (short = Kurzform für die Tabelle)
+  function verdict(m, v) {
+    const errs = v.summary?.error || 0;
+    if (v.error) return { cls: "warn", icon: "!", title: "Prüfung fehlgeschlagen", short: "Prüfung fehlgeschlagen" };
+    // Kein Szenario: der Validator hat nichts geprüft (und empfiehlt Zurückweisen) – nicht "konform" melden
+    if (!v.scenario) return { cls: "warn", icon: "?", title: "Nicht geprüft – kein Prüfszenario für dieses Profil", short: "nicht geprüft" };
+    // Bei reiner EN 16931 (Szenario "EN16931 (CII)" usw.) laufen die XRechnung-Regeln nicht mit
+    if (errs === 0) return { cls: "ok", icon: "✓", title: CONFORM_TITLE[m.header?.profile] || "Konform zur EN 16931", short: "konform" };
+    return { cls: "err", icon: "✕", title: "Nicht konform – Dokument zurückweisen", short: "nicht konform" };
+  }
+
   function renderStatus(m, v, res) {
     const s = v.summary || {};
     const errs = s.error || 0, warns = s.warning || 0, infos = s.information || 0;
-    let cls, icon, title;
-    if (v.error) { cls = "warn"; icon = "!"; title = "Prüfung fehlgeschlagen"; }
-    // Kein Szenario: der Validator hat nichts geprüft (und empfiehlt Zurückweisen) – nicht "konform" melden
-    else if (!v.scenario) { cls = "warn"; icon = "?"; title = "Nicht geprüft – kein Prüfszenario für dieses Profil"; }
-    // Bei reiner EN 16931 (Szenario "EN16931 (CII)" usw.) laufen die XRechnung-Regeln nicht mit
-    else if (errs === 0) { cls = "ok"; icon = "✓"; title = CONFORM_TITLE[m.header?.profile] || "Konform zur EN 16931"; }
-    else { cls = "err"; icon = "✕"; title = "Nicht konform – Dokument zurückweisen"; }
+    const { cls, icon, title } = verdict(m, v);
 
     const parts = [];
     if (errs) parts.push(`${errs} Fehler`);
@@ -351,13 +365,11 @@
         <div class="status-title">${esc(title)}</div>
         <div class="status-sub">${scen} · ${counts}</div>
       </div>
-      <div class="status-file">${esc(res.fileName)} <button class="btn small" id="btn-new">Neue Datei</button></div>`;
-    $("#btn-new").addEventListener("click", () => {
-      el.result.hidden = true;
-      el.dropzone.hidden = false;
-      el.dzError.hidden = true;
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    });
+      <div class="status-file">${esc(res.fileName)}
+        ${state.batch ? `<button class="btn small" id="btn-back">← Zur Liste</button>` : ""}
+        <button class="btn small" id="btn-new">Neue Datei</button></div>`;
+    $("#btn-new").addEventListener("click", resetToStart);
+    $("#btn-back")?.addEventListener("click", showBatch);
   }
 
   function renderKpis(m) {
@@ -711,12 +723,218 @@
     return out;
   }
 
+  /* --------------------------- Stapelprüfung ---------------------------- */
+
+  const SUPPORTED = /\.(xml|pdf)$/i;
+  const MAX_BYTES = 20 * 1024 * 1024;   // Grenze des Servers je Upload
+  const BATCH_WORKERS = 2;               // parallele Prüfungen (Server-Pool: 4)
+
+  function resetToStart() {
+    if (state.batch) state.batch.cancelled = true;
+    state.batch = null;
+    el.result.hidden = true;
+    el.batch.hidden = true;
+    el.dropzone.hidden = false;
+    el.dzError.hidden = true;
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  // Dateien (auch aus Ordnern) entgegennehmen: eine Datei -> Einzelansicht, mehrere -> Liste
+  function handleFiles(files) {
+    if (!files.length) return;
+    if (files.length === 1) { analyzeFile(files[0].file || files[0]); return; }
+    const list = files.map((f) => (f.file ? f : { file: f, path: f.webkitRelativePath || f.name }));
+    const usable = list.filter((f) => SUPPORTED.test(f.file.name));
+    const skipped = list.length - usable.length;
+    if (!usable.length) { showError("Keine XML- oder PDF-Dateien gefunden."); return; }
+    if (usable.length === 1) { analyzeFile(usable[0].file); return; }
+    usable.sort((a, b) => a.path.localeCompare(b.path, "de", { numeric: true }));
+    startBatch(usable, skipped);
+  }
+
+  // Ordner per Drag & Drop: Einträge rekursiv einsammeln (webkitGetAsEntry muss synchron im
+  // drop-Handler aufgerufen werden, danach sind die DataTransfer-Items ungültig)
+  async function collectDropped(dt) {
+    const entries = [...(dt.items || [])].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+    if (!entries.length) return [...(dt.files || [])];
+    const out = [];
+    const walk = async (entry) => {
+      if (entry.isFile) {
+        const file = await new Promise((ok, fail) => entry.file(ok, fail));
+        out.push({ file, path: entry.fullPath.replace(/^\//, "") });
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        for (;;) {   // readEntries liefert in Portionen, bis ein leeres Ergebnis kommt
+          const chunk = await new Promise((ok, fail) => reader.readEntries(ok, fail));
+          if (!chunk.length) break;
+          for (const e of chunk) await walk(e);
+        }
+      }
+    };
+    for (const e of entries) await walk(e);
+    return out;
+  }
+
+  async function startBatch(files, skipped) {
+    const batch = { items: files.map((f) => ({ ...f, status: "pending" })), skipped, cancelled: false, running: true };
+    state.batch = batch;
+    el.dzError.hidden = true;
+    el.dropzone.hidden = true;
+    el.result.hidden = true;
+    el.batch.hidden = false;
+    renderBatch();
+    let next = 0;
+    const worker = async () => {
+      while (!batch.cancelled && next < batch.items.length) {
+        const it = batch.items[next++];
+        it.status = "running";
+        renderBatchRow(it);
+        await checkBatchItem(it);
+        if (batch.cancelled) return;
+        renderBatchRow(it);
+        renderBatchSummary();
+      }
+    };
+    await Promise.all(Array.from({ length: BATCH_WORKERS }, worker));
+    batch.running = false;
+    if (state.batch === batch) renderBatchSummary();
+  }
+
+  // Eine Datei prüfen; aufbewahrt wird nur die Zusammenfassung (nicht XML/HTML), damit auch
+  // große Ordner den Browser-Speicher nicht füllen. Für die Details wird beim Öffnen neu geprüft.
+  async function checkBatchItem(it) {
+    if (it.file.size > MAX_BYTES) { it.status = "failed"; it.message = "Datei größer als 20 MB"; return; }
+    try {
+      const r = await fetch("/api/analyze?name=" + encodeURIComponent(it.file.name), {
+        method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Requested-With": "XRechnungViewer" },
+        body: it.file,
+      });
+      const res = await r.json();
+      if (!res.ok) throw new Error(res.error || "Unbekannter Fehler");
+      const m = res.model || {}, v = res.validation || {}, h = m.header || {}, t = m.totals || {};
+      const vd = verdict(m, v);
+      Object.assign(it, {
+        status: "done", cls: vd.cls, verdict: vd.short,
+        errors: v.summary?.error || 0, warnings: v.summary?.warning || 0, infos: v.summary?.information || 0,
+        message: v.error ? v.error.split("\n")[0] : "",
+        number: h.number, issueDate: h.issueDate, dueDate: h.dueDate, currency: h.currency,
+        seller: m.seller?.name, buyer: m.buyer?.name, profile: h.profileName, scenario: v.scenario,
+        due: t.due ?? t.grandTotal, format: res.format,
+        pdfIssues: (res.pdfCheck?.checks || []).filter((c) => c.status !== "ok").length,
+      });
+    } catch (e) {
+      it.status = "failed";
+      it.message = e.message.split("\n")[0];
+    }
+  }
+
+  function showBatch() {
+    el.result.hidden = true;
+    el.dropzone.hidden = true;
+    el.batch.hidden = false;
+    renderBatchSummary();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function renderBatch() {
+    el.batchTable.innerHTML = state.batch.items.map((it, i) => `<tr data-i="${i}"></tr>`).join("");
+    state.batch.items.forEach(renderBatchRow);
+    renderBatchSummary();
+  }
+
+  function renderBatchRow(it) {
+    if (!state.batch) return;
+    const i = state.batch.items.indexOf(it);
+    const tr = el.batchTable.querySelector(`tr[data-i="${i}"]`);
+    if (!tr) return;
+    const name = `<td class="b-file" title="${esc(it.path)}">${esc(it.path)}</td>`;
+    tr.className = it.status === "done" ? "b-row b-open" : "b-row";
+    if (it.status === "pending" || it.status === "running") {
+      tr.innerHTML = `${name}<td colspan="8" class="b-wait">${it.status === "running" ? "wird geprüft…" : "wartet"}</td>`;
+    } else if (it.status === "failed") {
+      tr.innerHTML = `${name}<td><span class="b-verdict fail">nicht lesbar</span></td><td colspan="7" class="b-msg">${esc(it.message)}</td>`;
+    } else {
+      const counts = `${it.errors} / ${it.warnings} / ${it.infos}`;
+      tr.innerHTML = `${name}
+        <td><span class="b-verdict ${it.cls}" title="${esc(it.scenario || it.message || "")}">${esc(it.verdict)}</span>
+          ${it.pdfIssues ? `<span class="b-pdf" title="Auffälligkeiten im PDF-Container">PDF: ${it.pdfIssues}</span>` : ""}</td>
+        <td class="r">${counts}</td>
+        <td title="${esc(it.number || "")}">${esc(it.number || "–")}</td>
+        <td title="${esc(plainDate(it.issueDate) || "")}">${fmtDate(it.issueDate) || "–"}</td>
+        <td title="${esc(it.seller || "")}">${esc(it.seller || "–")}</td><td title="${esc(it.profile || "")}">${esc(it.profile || "–")}</td>
+        <td class="r">${money(it.due, it.currency)}</td><td>${fmtDate(it.dueDate) || "–"}</td>`;
+    }
+  }
+
+  function renderBatchSummary() {
+    const b = state.batch;
+    if (!b) return;
+    const done = b.items.filter((it) => it.status === "done" || it.status === "failed");
+    const count = (pred) => b.items.filter(pred).length;
+    const parts = [
+      `${b.items.length} Dateien`,
+      `<span class="b-sum ok">${count((it) => it.cls === "ok")} konform</span>`,
+      `<span class="b-sum err">${count((it) => it.cls === "err")} nicht konform</span>`,
+      `<span class="b-sum warn">${count((it) => it.cls === "warn")} nicht geprüft</span>`,
+    ];
+    const failed = count((it) => it.status === "failed");
+    if (failed) parts.push(`<span class="b-sum fail">${failed} nicht lesbar</span>`);
+    if (b.skipped) parts.push(`${b.skipped} übersprungen (kein XML/PDF)`);
+    const progress = b.running ? `<span class="b-progress">Prüfe ${done.length} von ${b.items.length}…</span>` : "";
+    el.batchSummary.innerHTML = parts.join(" · ") + progress;
+  }
+
+  // CSV für Excel (deutsch): Semikolon, Dezimalkomma, UTF-8 mit BOM. Textfelder, die mit
+  // = + - @ beginnen, bekommen ein Hochkomma vorangestellt (keine Formeln aus fremden Rechnungen).
+  function csvText(v) {
+    let s = v == null ? "" : String(v).replace(/\s+/g, " ").trim();   // Zeilenumbrüche aus dem XML
+    if (/^[=+\-@]/.test(s)) s = "'" + s;
+    return /[";]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }
+  function csvNum(v) {
+    const n = Number(v);
+    return v == null || v === "" || !Number.isFinite(n) ? "" : n.toFixed(2).replace(".", ",");
+  }
+  const CSV_COLS = [
+    ["Datei", (it) => csvText(it.path)],
+    ["Ergebnis", (it) => csvText(it.status === "failed" ? "nicht lesbar" : it.verdict)],
+    ["Fehler", (it) => it.errors ?? ""], ["Warnungen", (it) => it.warnings ?? ""], ["Hinweise", (it) => it.infos ?? ""],
+    ["Rechnungsnummer", (it) => csvText(it.number)],
+    ["Rechnungsdatum", (it) => csvText(plainDate(it.issueDate))],
+    ["Verkäufer", (it) => csvText(it.seller)], ["Käufer", (it) => csvText(it.buyer)],
+    ["Format", (it) => csvText(it.format)], ["Profil", (it) => csvText(it.profile)],
+    ["Prüfszenario", (it) => csvText(it.scenario)],
+    ["Zu zahlen", (it) => csvNum(it.due)], ["Währung", (it) => csvText(it.currency)],
+    ["Fällig am", (it) => csvText(plainDate(it.dueDate))],
+    ["PDF-Auffälligkeiten", (it) => it.pdfIssues ?? ""],
+    ["Meldung", (it) => csvText(it.message)],
+  ];
+
+  function downloadBatchCsv() {
+    const b = state.batch;
+    if (!b) return;
+    const rows = [CSV_COLS.map(([h]) => h).join(";")]
+      .concat(b.items.filter((it) => it.status === "done" || it.status === "failed")
+        .map((it) => CSV_COLS.map(([, f]) => f(it)).join(";")));
+    const blob = new Blob(["﻿" + rows.join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `pruefung-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
   /* ------------------------------ Events ------------------------------- */
 
   el.btnBrowse.addEventListener("click", () => el.fileInput.click());
   el.fileInput.addEventListener("change", () => {
-    if (el.fileInput.files?.[0]) analyzeFile(el.fileInput.files[0]);
+    handleFiles([...(el.fileInput.files || [])]);
     el.fileInput.value = "";
+  });
+  el.btnFolder.addEventListener("click", () => el.folderInput.click());
+  el.folderInput.addEventListener("change", () => {
+    handleFiles([...(el.folderInput.files || [])]);
+    el.folderInput.value = "";
   });
 
   ["dragenter", "dragover"].forEach((ev) => el.dropzone.addEventListener(ev, (e) => {
@@ -726,8 +944,8 @@
     e.preventDefault(); el.dropzone.classList.remove("drag");
   }));
   el.dropzone.addEventListener("drop", (e) => {
-    const f = e.dataTransfer?.files?.[0];
-    if (f) analyzeFile(f);
+    if (!e.dataTransfer) return;
+    collectDropped(e.dataTransfer).then(handleFiles, (err) => showError("Dateien konnten nicht gelesen werden: " + err.message));
   });
   document.addEventListener("dragover", (e) => e.preventDefault());
   document.addEventListener("drop", (e) => e.preventDefault());
@@ -739,6 +957,14 @@
     if (b) gotoLine(b.dataset.line);
   });
   $$(".btn-report-dl").forEach((b) => b.addEventListener("click", downloadReport));
+
+  el.batchTable.addEventListener("click", (e) => {
+    const tr = e.target.closest("tr.b-open");
+    const it = tr && state.batch?.items[tr.dataset.i];
+    if (it) analyzeBlob(it.file, it.file.name);
+  });
+  $("#btn-batch-csv").addEventListener("click", downloadBatchCsv);
+  $("#btn-batch-new").addEventListener("click", resetToStart);
 
   $$("[data-sev]").forEach((b) => b.addEventListener("click", () => {
     state.filter = b.dataset.sev;

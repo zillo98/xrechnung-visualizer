@@ -8,6 +8,8 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
 ## Funktionen
 
 - **Drag & Drop** von XRechnung-XML (CII `CrossIndustryInvoice`, UBL `Invoice`/`CreditNote`)
+- **Stapelprüfung**: mehrere Dateien oder ganze Ordner auf einmal prüfen, Ergebnisliste mit
+  CSV-Export (siehe [unten](#stapelprüfung))
 - **ZUGFeRD-/Factur-X-PDFs**: die eingebettete Rechnungs-XML wird aus dem PDF/A-3-Container
   gelesen und wie eine XML-Rechnung geprüft und dargestellt
 - **Validierung** mit dem KoSIT-Validator 1.6.3 gegen die offizielle
@@ -35,6 +37,23 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
   XRechnung 2.x), meldet die App „nicht geprüft“ statt „konform“ und erklärt, welches Profil
   die Rechnung nennt und warum es nicht geprüft wurde
 - **XML-Quelltext** mit Syntax-Highlighting und Zeilennummern
+
+### Stapelprüfung
+
+Werden mehrere Dateien ausgewählt oder abgelegt (auch ganze Ordner, samt Unterordnern), prüft
+die App sie nacheinander, je zwei gleichzeitig, und zeigt eine Liste mit Ergebnis, Anzahl der
+Fehler/Warnungen/Hinweise, Rechnungsnummer, Datum, Verkäufer, Profil, Betrag und Fälligkeit.
+Andere Dateien als `.xml` und `.pdf` werden übersprungen.
+
+- Ein Klick auf eine Zeile öffnet die Rechnung mit allen Details, „← Zur Liste“ führt zurück.
+  Dafür wird die Datei erneut geprüft; die Liste selbst hält nur die Zusammenfassung, damit
+  auch große Ordner den Browser-Speicher nicht füllen.
+- **CSV exportieren** speichert die Liste für Excel (Semikolon, Dezimalkomma, UTF-8). Texte aus
+  den Rechnungen, die mit `=`, `+`, `-` oder `@` beginnen, bekommen ein Hochkomma vorangestellt,
+  damit Excel sie nicht als Formel ausführt.
+- Die Dateien bleiben im Browser und gehen nur an den lokalen Server.
+
+![Stapelprüfung](docs/10-stapelpruefung.png)
 
 ### Unterpositionen
 
@@ -115,8 +134,14 @@ Artikelnummern, Artikelbeschreibungen, Ansprechpartner und BIC):
 java -cp lib\pdfbox-app-3.0.8.jar tools\MakeZugferd.java samples\beispielrechnung-cii.xml samples\beispielrechnung-zugferd.pdf
 ```
 
-![Ergebnis](docs/02-ergebnis.png)
-![Prüfbericht](docs/03-pruefbericht.png)
+## Ansichten
+
+| | |
+|---|---|
+| ![Ergebnis](docs/02-ergebnis.png) Ergebnis mit Kennzahlen und Positionen | ![Prüfbericht](docs/03-pruefbericht.png) Prüfbericht mit Erklärung und Zeilenangabe |
+| ![XML-Sprung](docs/09-xml-sprung.png) Sprung zur Fehlerstelle im XML | ![Offizielle Darstellung](docs/04-offiziell.png) Offizielle KoSIT-Darstellung |
+| ![ZUGFeRD EXTENDED](docs/05-zugferd.png) ZUGFeRD EXTENDED mit FeRD-Regeln geprüft | ![PDF-Container](docs/08-pdf-container.png) PDF-Container-Prüfung (Fehlerfall ohne PDF/A) |
+| ![Anlagen](docs/06-anlagen.png) Anlagen und Zahlungsangaben | ![Unterpositionen](docs/07-subpositionen.png) Unterpositionen |
 
 ## Start
 

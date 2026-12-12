@@ -27,15 +27,46 @@
   <section id="dropzone" class="dropzone">
     <div class="dz-inner" id="dz-inner">
       <div class="dz-icon">📄</div>
-      <h2>Rechnung hierher ziehen</h2>
-      <p>XML-Dateien (<strong>XRechnung</strong>, CII oder UBL) und <strong>ZUGFeRD-/Factur-X-PDFs</strong> werden geprüft und visualisiert.</p>
+      <h2>Rechnungen hierher ziehen</h2>
+      <p>XML-Dateien (<strong>XRechnung</strong>, CII oder UBL) und <strong>ZUGFeRD-/Factur-X-PDFs</strong> werden geprüft und visualisiert.
+        Mehrere Dateien oder ganze Ordner werden nacheinander geprüft und als Liste angezeigt.</p>
       <div class="dz-actions">
-        <button id="btn-browse" class="btn primary">Datei auswählen…</button>
+        <button id="btn-browse" class="btn primary">Dateien auswählen…</button>
+        <button id="btn-folder" class="btn">Ordner auswählen…</button>
         <span id="sample-list" class="sample-list"></span>
       </div>
-      <input type="file" id="file-input" accept=".xml,.pdf,text/xml,application/xml,application/pdf" hidden>
+      <input type="file" id="file-input" accept=".xml,.pdf,text/xml,application/xml,application/pdf" multiple hidden>
+      <input type="file" id="folder-input" webkitdirectory hidden>
     </div>
     <div id="dz-error" class="dz-error" hidden></div>
+  </section>
+
+  <!-- Stapelprüfung (mehrere Dateien) -->
+  <section id="batch" hidden>
+    <div class="batch-head">
+      <div>
+        <h2>Stapelprüfung</h2>
+        <div id="batch-summary" class="batch-summary"></div>
+      </div>
+      <div class="batch-actions">
+        <button id="btn-batch-csv" class="btn small" title="Ergebnistabelle als CSV-Datei (Excel) speichern">CSV exportieren ↓</button>
+        <button id="btn-batch-new" class="btn small">Neue Prüfung</button>
+      </div>
+    </div>
+    <div id="batch-error" class="dz-error" hidden></div>
+    <div class="card">
+      <p class="batch-note">Klick auf eine Zeile öffnet die Rechnung mit allen Details. Die Dateien bleiben nur im Browser und auf diesem Rechner.</p>
+      <div class="tbl-wrap">
+        <table class="tbl batch-tbl" id="batch-table">
+          <thead><tr>
+            <th>Datei</th><th>Ergebnis</th><th class="r" title="Fehler / Warnungen / Hinweise">F / W / H</th>
+            <th>Rechnungsnr.</th><th>Datum</th><th>Verkäufer</th><th>Profil</th>
+            <th class="r">Zu zahlen</th><th>Fällig</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
   </section>
 
   <!-- Result -->
