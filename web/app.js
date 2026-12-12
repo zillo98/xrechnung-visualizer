@@ -120,7 +120,10 @@
      reject-defaults.js. Der offizielle Prüfbericht des Validators bleibt davon unberührt. */
   const REJECT_FORMAT = "xrechnung-viewer/zurueckweisungsgruende";
   const REJECT_MAX = 5000;
-  const reject = { entries: [], custom: false, exact: new Map(), patterns: [], cache: new Map(), status: "", error: "" };
+  // edits zählt die Änderungen (jede wird gespeichert), dropped: bis zu dieser Änderung nicht speichern,
+  // unsaved: das letzte Speichern ist fehlgeschlagen
+  const reject = { entries: [], custom: false, exact: new Map(), patterns: [], cache: new Map(), status: "", error: "",
+    edits: 0, dropped: 0, unsaved: false };
 
   // Beliebige Eingabe (Datei, Import, Standardliste) in saubere Einträge { code, note } bringen
   function rejectEntries(raw) {
@@ -194,12 +197,20 @@
     return rejectEntries(j.entries);
   }
 
+  // Gespeicherte Liste laden. Gespeichert wird erst danach: rejectSaving wartet auf das Laden.
   async function rejectLoad() {
     try {
       const r = await fetch("/api/reject-list");
       if (r.status === 204 || r.status === 404) return;   // keine eigene Liste (404: älterer Server): Standardliste bleibt
       if (!r.ok) throw new Error(`Server antwortet mit ${r.status}`);
       rejectSet(rejectParse(await r.text()), true);
+      if (reject.edits > reject.dropped) {
+        // Schon vor dem Ende des Ladens geändert: Die Änderung beruht auf der Standardliste und würde
+        // die gespeicherte Liste ersetzen. Sie wird deshalb verworfen und nicht gespeichert.
+        reject.dropped = reject.edits;
+        reject.status = "";
+        reject.error = "Die gespeicherte Liste war noch nicht geladen. Die letzte Änderung wurde deshalb verworfen – bitte wiederholen.";
+      }
     } catch (e) {
       reject.error = `Die gespeicherte Liste konnte nicht gelesen werden (${e.message}). Es gilt die Standardliste; `
         + "die Datei bleibt unverändert, bis hier etwas geändert wird.";
@@ -211,18 +222,21 @@
   // Die Standardliste (reject.custom = false) wird nicht gespeichert, sondern die Datei gelöscht.
   let rejectSaving = Promise.resolve();
   function rejectSave() {
-    const reset = !reject.custom;
+    const reset = !reject.custom, edit = ++reject.edits;
     reject.status = "Speichere…";
     reject.error = "";
     const body = reset ? null : rejectJson();
     rejectSaving = rejectSaving.then(async () => {
+      if (edit <= reject.dropped) return;   // beim Laden verworfen (siehe rejectLoad)
       try {
         const r = await fetch("/api/reject-list", { method: reset ? "DELETE" : "PUT",
           headers: { "Content-Type": "application/json", ...UI_HEADER }, body });
         if (!r.ok) throw new Error(r.status === 404 ? "der laufende Server kennt die Liste noch nicht – bitte neu bauen und starten" : `Server antwortet mit ${r.status}`);
         reject.status = reset ? "Standardliste wiederhergestellt." : `Gespeichert um ${new Date().toLocaleTimeString("de-DE")}.`;
+        reject.unsaved = false;
       } catch (e) {
         reject.status = "";
+        reject.unsaved = true;
         reject.error = `Speichern fehlgeschlagen: ${e.message}. Die Änderung gilt nur, bis die Seite neu geladen wird.`;
       }
       renderRejectHead();
@@ -255,6 +269,9 @@
     if (!exact) rejectAdd(code, "", !!pattern);
     // Eintrag entfernen; bleibt der Code danach über ein Muster Zurückweisungsgrund, stattdessen Ausnahme
     else if (!exact.except && pattern) { exact.except = true; exact.note = ""; rejectChanged(); }
+    // Ausnahme ohne passendes Muster (z. B. Muster inzwischen entfernt): Entfernen ließe den Code
+    // toleriert, deshalb zum gewöhnlichen Eintrag machen
+    else if (exact.except && !pattern) { delete exact.except; exact.note = ""; rejectChanged(); }
     else rejectRemove(code);
   }
 
@@ -876,6 +893,9 @@
   // und Hinweise; withGoto: Sprung in den XML-Quelltext anbieten
   function valGroupsHtml(msgs, filter, withGoto) {
     const isRej = (m) => isRejectCode(ruleKey(m.code, m.text));
+    // Kennung je Meldung, gleiche Meldungen durchgezählt (siehe redrawMsgs)
+    const seen = new Map(), keys = new Map();
+    for (const m of msgs) { const k = msgKey(m), n = seen.get(k) || 0; seen.set(k, n + 1); keys.set(m, `${k}|${n}`); }
     const groups = [
       ["error", "error", "Zurückweisungsgründe", "Fehler, die auf der Liste der Zurückweisungsgründe stehen.", isRej],
       ["error", "tol", "Fehler ohne Zurückweisungsgrund", "Regelverstöße, die nicht auf der Liste stehen – tolerierbar.", (m) => !isRej(m)],
@@ -889,7 +909,7 @@
       if (!shown) return "";
       return `<div class="val-group sev-${cls}">
         <div class="val-group-head">${esc(title)}<span class="vg-count">${list.length} · ${esc(desc)}</span></div>
-        ${list.map((m) => `<div class="val-item" data-open="0" data-key="${esc(msgKey(m))}">
+        ${list.map((m) => `<div class="val-item" data-open="0" data-key="${esc(keys.get(m))}">
           <div class="val-item-head">
             <span class="val-code">${dash(m.code)}</span>
             <span class="val-name">${esc(shortText(m.text))}</span>
@@ -1712,7 +1732,8 @@
   /* Häufigste Regelverstöße im Stapel. Schemafehler haben Codes wie cvc-complex-type.2.4.a;
      Meldungen ganz ohne Code werden nach ihrem Text gruppiert. */
 
-  const ruleKey = (code, text) => code || shortText(text).replace(/\s+/g, " ").trim().slice(0, 80) || "(ohne Code)";
+  // Im Schlüssel aus dem Text wird * ersetzt: In der Liste der Zurückweisungsgründe steht * für ein Muster.
+  const ruleKey = (code, text) => code || shortText(text).replace(/\s+/g, " ").trim().slice(0, 80).replace(/\*/g, "∗") || "(ohne Code)";
 
   // Regelcodes einer Datei (je Code einmal, mit Anzahl); den Meldungstext hält nur die Statistik
   function collectCodes(b, messages) {
@@ -1721,15 +1742,23 @@
       if (msg.severity !== "error" && msg.severity !== "warning") continue;
       const key = ruleKey(msg.code, msg.text);
       const c = codes.get(key);
-      if (c) { c.count++; continue; }
-      codes.set(key, { code: key, severity: msg.severity, count: 1 });
-      ensureRule(b, key, msg.severity, shortText(msg.text).replace(/\s+/g, " ").trim());
+      if (!c) {
+        codes.set(key, { code: key, severity: msg.severity, count: 1 });
+        ensureRule(b, key, msg.severity, shortText(msg.text).replace(/\s+/g, " ").trim());
+        continue;
+      }
+      c.count++;
+      // derselbe Code als Warnung und als Fehler: der Fehler zählt
+      if (msg.severity === "error" && c.severity !== "error") { c.severity = "error"; ensureRule(b, key, "error", ""); }
     }
     return [...codes.values()];
   }
 
+  // Regel anlegen. Ist sie in einer Datei Warnung und in einer anderen Fehler, gilt sie als Fehler.
   function ensureRule(b, code, severity, label) {
-    if (!b.rules.has(code)) b.rules.set(code, { code, severity, label: label || "", files: 0, count: 0, sellers: new Set() });
+    const r = b.rules.get(code);
+    if (!r) b.rules.set(code, { code, severity, label: label || "", files: 0, count: 0, sellers: new Set() });
+    else if (severity === "error") r.severity = "error";
   }
 
   function registerRules(b, it) {
@@ -1806,7 +1835,8 @@
   function renderRejectHead() {
     const n = reject.entries.length;
     $("#rj-summary").innerHTML = `${fmtInt(n)} ${n === 1 ? "Eintrag" : "Einträge"} · `
-      + (reject.custom ? "eigene Liste, gespeichert in <code>einstellungen/zurueckweisungsgruende.json</code>" : "Standardliste (unverändert)")
+      + (reject.unsaved ? "<strong>Änderungen nicht gespeichert</strong>"
+        : reject.custom ? "eigene Liste, gespeichert in <code>einstellungen/zurueckweisungsgruende.json</code>" : "Standardliste (unverändert)")
       + (reject.status ? `<span class="b-meta">${esc(reject.status)}</span>` : "");
     const err = $("#rj-error");
     err.hidden = !reject.error;
@@ -2528,6 +2558,6 @@
   window.addEventListener("hashchange", route);
   loadSamples();
   el.rejectCount.textContent = reject.entries.length;
-  rejectLoad();
+  rejectSaving = rejectLoad().catch(() => {});
   route();
 })();
