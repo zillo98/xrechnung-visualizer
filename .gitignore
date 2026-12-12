@@ -10,3 +10,7 @@ backup-*/
 
 # Original-Downloads der KoSIT-Komponenten (entpackt unter vendor/ enthalten)
 vendor/*.zip
+
+# Lokale Einstellungen von Claude Code (gehoeren nicht ins Repo)
+.claude/
+CLAUDE.local.md
