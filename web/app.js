@@ -915,7 +915,8 @@
       items, byNr: new Map(items.map((it) => [it.nr, it])),
       run: new Date().toISOString(), skipped: 0, imported: false,
       cancelled: false, running: false, startedAt: performance.now(), tookMs: null,
-      view: { filter: "all", rule: null, query: "", sort: null, cols: {}, page: 0, pageSize: 100 },
+      // results: angehakte Ergebnisse (leer = alle), cols: Spaltenfilter
+      view: { results: new Set(), rule: null, query: "", sort: null, cols: {}, page: 0, pageSize: 100 },
       filterFn: null, order: null, visible: null, dirty: true, rowMap: new Map(), scrollY: 0,
       counts: { done: 0, ok: 0, err: 0, warn: 0, none: 0, fail: 0, dup: 0 },
       dupGroups: new Map(),  // Nummer + USt-IdNr. bzw. Name des Verkäufers -> Gruppe gleicher Rechnungen
@@ -1076,9 +1077,12 @@
   // Bedienelemente an die Ansicht einer (neuen oder importierten) Liste anpassen
   function resetBatchControls(b) {
     const v = b.view;
-    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === v.filter));
     $("#batch-search").value = v.query;
-    $$("[data-cf]", el.colFilter).forEach((x) => { x.value = x.dataset.cf === "result" ? v.filter : ""; x.classList.remove("on"); });
+    $$("[data-cf]", el.colFilter).forEach((x) => {
+      if (x.matches(".msel")) mselSet(x, []);
+      else { x.value = ""; x.classList.remove("on"); }
+    });
+    syncResultControls(b);
     $("#batch-rules-warn").checked = false;
     el.batchError.hidden = true;
     el.batchInfo.hidden = true;
@@ -1108,10 +1112,12 @@
 
   function compileFilter(v) {
     const c = v.cols, tests = [];
-    const f = v.filter;
-    if (f === "fail") tests.push((it) => it.status === "failed");
-    else if (f === "dup") tests.push(isDup);
-    else if (f !== "all") tests.push((it) => it.status === "done" && it.cls === f);
+    // Mehrfachauswahl: eine Datei passt, wenn einer der angehakten Werte zutrifft
+    const r = v.results;
+    if (r.size) {
+      tests.push((it) => (it.status === "failed" ? r.has("fail") : it.status === "done" && r.has(it.cls))
+        || (r.has("dup") && isDup(it)));
+    }
     if (v.rule) tests.push((it) => !!it.codes?.some((x) => x.code === v.rule));
     if (v.query) tests.push((it) => lc([it.path, it.number, it.seller, it.sellerVat, it.buyer].filter(Boolean).join(" ")).includes(v.query));
     const nr = parseRange(c.nr);
@@ -1122,12 +1128,14 @@
       const q = c.seller.replace(/\s+/g, "");
       tests.push((it) => lc(it.seller).includes(c.seller) || lc(it.sellerVat).replace(/\s+/g, "").includes(q));
     }
-    if (c.profile) tests.push((it) => it.profile === c.profile);
+    if (c.profile) { const ps = new Set(c.profile); tests.push((it) => ps.has(it.profile)); }
     const isDone = (it) => it.status === "done" && it.cls !== "none";
-    if (c.counts === "e") tests.push((it) => isDone(it) && it.errors > 0);
-    else if (c.counts === "w") tests.push((it) => isDone(it) && it.warnings > 0);
-    else if (c.counts === "i") tests.push((it) => isDone(it) && it.infos > 0);
-    else if (c.counts === "0") tests.push((it) => isDone(it) && !it.errors && !it.warnings && !it.infos);
+    if (c.counts) {
+      const COUNT_TESTS = { e: (it) => it.errors > 0, w: (it) => it.warnings > 0, i: (it) => it.infos > 0,
+        0: (it) => !it.errors && !it.warnings && !it.infos };
+      const ts = c.counts.map((k) => COUNT_TESTS[k]).filter(Boolean);
+      tests.push((it) => isDone(it) && ts.some((t) => t(it)));
+    }
     const dateRange = (key, from, to) => {
       if (!from && !to) return;
       tests.push((it) => { const d = normDate(it[key]); return !!d && (!from || d >= from) && (!to || d <= to); });
@@ -1316,36 +1324,79 @@
     return isNaN(d) ? String(run) : d.toLocaleString("de-DE");
   }
 
+  // Profile kommen erst beim Prüfen dazu; angehakte bleiben angehakt
   function renderProfileOptions(b) {
     b.profilesChanged = false;
-    const sel = $('[data-cf="profile"]', el.colFilter);
-    const cur = sel.value;
+    const d = $('[data-cf="profile"]', el.colFilter);
+    const cur = new Set(mselValues(d));
     const list = [...b.profiles].sort((x, y) => COLL.compare(x, y));
-    sel.innerHTML = `<option value="">alle</option>` + list.map((p) => `<option>${esc(p)}</option>`).join("");
-    sel.value = list.includes(cur) ? cur : "";
+    $(".msel-opts", d).innerHTML = list.length
+      ? list.map((p) => `<label><input type="checkbox" value="${esc(p)}"${cur.has(p) ? " checked" : ""}> ${esc(p)}</label>`).join("")
+      : `<div class="msel-empty">noch keine Profile</div>`;
+    mselSync(d);
   }
 
-  // Spaltenfilter auslesen (Texte in Kleinbuchstaben, Beträge als Zahl, Daten als JJJJ-MM-TT)
+  /* Mehrfachauswahl in der Filterzeile: <details class="msel"> mit Häkchen. Die Liste liegt
+     "fixed" über der Seite, sonst schneidet der waagerecht scrollende Tabellenrahmen sie ab. */
+  const mselValues = (d) => $$("input:checked", d).map((x) => x.value);
+  function mselSync(d) {
+    const checked = $$("input:checked", d).map((x) => x.parentElement.textContent.trim());
+    const sum = $("summary", d);
+    sum.textContent = !checked.length ? "alle" : checked.length === 1 ? checked[0] : `${checked.length} gewählt`;
+    sum.title = checked.length ? checked.join("\n") : "";
+    sum.classList.toggle("on", checked.length > 0);
+  }
+  function mselSet(d, values) {
+    const set = new Set(values);
+    $$("input[type=checkbox]", d).forEach((x) => { x.checked = set.has(x.value); });
+    mselSync(d);
+  }
+  function mselPlace(d) {
+    const r = $("summary", d).getBoundingClientRect(), list = $(".msel-list", d);
+    list.style.minWidth = Math.max(r.width, 180) + "px";
+    list.style.top = r.bottom + 4 + "px";
+    list.style.left = Math.max(8, Math.min(r.left, innerWidth - list.offsetWidth - 8)) + "px";
+  }
+  const closeMsels = (except) => $$(".msel[open]").forEach((d) => { if (d !== except) d.open = false; });
+
+  // Ergebnis-Knöpfe und Ergebnis-Auswahl zeigen denselben Zustand (view.results)
+  function syncResultControls(b) {
+    const r = b.view.results;
+    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === "all" ? !r.size : r.has(x.dataset.bf)));
+    mselSet($('[data-cf="result"]', el.colFilter), [...r]);
+  }
+
+  // Spaltenfilter auslesen (Texte in Kleinbuchstaben, Beträge als Zahl, Daten als JJJJ-MM-TT,
+  // Mehrfachauswahl als Liste der angehakten Werte)
   function readColFilters(b) {
     const cols = {};
     for (const inp of $$("[data-cf]", el.colFilter)) {
-      const k = inp.dataset.cf, val = inp.value.trim();
-      inp.classList.toggle("on", !!val && val !== "all");
-      if (k === "result") { b.view.filter = val || "all"; continue; }
+      const k = inp.dataset.cf;
+      if (inp.matches(".msel")) {
+        const vals = mselValues(inp);
+        if (k === "result") b.view.results = new Set(vals);
+        else if (vals.length) cols[k] = vals;
+        continue;
+      }
+      const val = inp.value.trim();
+      inp.classList.toggle("on", !!val);
       if (!val) continue;
       if (k === "dueMin" || k === "dueMax") { const n = Number(val); if (Number.isFinite(n)) cols[k] = n; }
       else if (k === "path" || k === "number" || k === "seller") cols[k] = val.toLowerCase();
       else cols[k] = val;
     }
     b.view.cols = cols;
-    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === b.view.filter));
+    syncResultControls(b);
   }
 
   function clearFilters(b) {
-    Object.assign(b.view, { filter: "all", rule: null, query: "", cols: {} });
+    Object.assign(b.view, { results: new Set(), rule: null, query: "", cols: {} });
     $("#batch-search").value = "";
-    $$("[data-cf]", el.colFilter).forEach((x) => { x.value = x.dataset.cf === "result" ? "all" : ""; x.classList.remove("on"); });
-    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === "all"));
+    $$("[data-cf]", el.colFilter).forEach((x) => {
+      if (x.matches(".msel")) mselSet(x, []);
+      else { x.value = ""; x.classList.remove("on"); }
+    });
+    syncResultControls(b);
     viewChanged(b);
   }
 
@@ -1936,11 +1987,13 @@
     const btn = e.target.closest("[data-bf]");
     const b = state.batch;
     if (!btn || !b) return;
-    b.view.filter = btn.dataset.bf;
-    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x === btn));
-    const sel = $('[data-cf="result"]', el.colFilter);
-    sel.value = b.view.filter;
-    sel.classList.toggle("on", b.view.filter !== "all");
+    // Klick: nur dieses Ergebnis (erneuter Klick: wieder alle); Strg/⌘-Klick: hinzunehmen oder entfernen
+    const r = b.view.results, v = btn.dataset.bf;
+    if (v === "all") r.clear();
+    else if (e.ctrlKey || e.metaKey) { if (r.has(v)) r.delete(v); else r.add(v); }
+    else if (r.size === 1 && r.has(v)) r.clear();
+    else { r.clear(); r.add(v); }
+    syncResultControls(b);
     viewChanged(b);
   });
   let typingTimer = 0;
@@ -1958,10 +2011,35 @@
   });
   el.colFilter.addEventListener("change", (e) => {
     const b = state.batch;
-    if (!b || !e.target.matches("select[data-cf]")) return;   // Eingabefelder laufen über "input"
+    if (!b || !e.target.matches(".msel input")) return;   // Eingabefelder laufen über "input"
+    mselSync(e.target.closest(".msel"));
     readColFilters(b);
     viewChanged(b);
   });
+  // Mehrfachauswahl: "Alle anzeigen" hebt die Auswahl der Spalte auf
+  el.colFilter.addEventListener("click", (e) => {
+    const btn = e.target.closest(".msel-clear");
+    const b = state.batch;
+    if (!btn || !b) return;
+    const d = btn.closest(".msel");
+    mselSet(d, []);
+    d.open = false;
+    readColFilters(b);
+    viewChanged(b);
+  });
+  // geöffnete Liste an die Seite heften; nur eine zur Zeit offen
+  el.colFilter.addEventListener("toggle", (e) => {
+    if (!e.target.matches?.(".msel") || !e.target.open) return;
+    closeMsels(e.target);
+    exportMenu.open = false;
+    mselPlace(e.target);
+  }, true);
+  document.addEventListener("click", (e) => { if (!e.target.closest(".msel")) closeMsels(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMsels(); });
+  // beim Scrollen (Seite oder Tabelle, auch wenn ein Filter die Tabelle kürzt) folgt die Liste ihrem Feld
+  const placeOpenMsels = () => $$(".msel[open]").forEach(mselPlace);
+  document.addEventListener("scroll", (e) => { if (!e.target.closest?.(".msel-list")) placeOpenMsels(); }, true);
+  window.addEventListener("resize", placeOpenMsels);
   $("#batch-clear").addEventListener("click", () => { if (state.batch) clearFilters(state.batch); });
   $$("#batch-table th[data-sort]").forEach((th) => th.addEventListener("click", () => {
     const b = state.batch;

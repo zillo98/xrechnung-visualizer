@@ -73,10 +73,12 @@ Andere Dateien als `.xml` und `.pdf` werden übersprungen, ebenso versteckte und
   Dateien stehen immer am Ende. Läuft die Prüfung noch, wird erst am Ende neu sortiert, damit die
   Zeilen nicht unter dem Mauszeiger springen. Unter jeder Überschrift steht ein **Spaltenfilter**:
   Nr. (einzeln oder Bereich wie `100-200`), Text bei Datei, Rechnungsnummer und Verkäufer (Name
-  oder USt-IdNr.), Auswahl bei Ergebnis, Meldungen (mit Fehlern, Warnungen, Hinweisen oder ohne)
-  und Profil, von/bis bei Rechnungsdatum, Betrag und Fälligkeit. Dazu kommen die Knöpfe nach
-  Ergebnis und eine Suche über Dateiname, Rechnungsnummer, Verkäufer und Käufer. Alles lässt sich
-  kombinieren; „Filter zurücksetzen“ hebt alles auf.
+  oder USt-IdNr.), **Mehrfachauswahl** mit Häkchen bei Ergebnis, Meldungen (mit Fehlern, Warnungen,
+  Hinweisen oder ohne) und Profil, von/bis bei Rechnungsdatum, Betrag und Fälligkeit. Innerhalb
+  einer Mehrfachauswahl genügt ein angehakter Wert (z. B. „nicht konform“ oder „doppelt“),
+  verschiedene Spalten müssen alle passen. Dazu kommen die Knöpfe nach Ergebnis (Klick: nur dieses
+  Ergebnis, Strg-/⌘-Klick: weitere dazunehmen) und eine Suche über Dateiname, Rechnungsnummer,
+  Verkäufer und Käufer. „Filter zurücksetzen“ hebt alles auf.
 - **Häufigste Regelverstöße**: Über der Liste steht, welche Regeln in wie vielen Dateien und bei
   wie vielen Verkäufern verletzt sind, zuerst die fünf häufigsten, auf Wunsch alle und auch die
   Warnungen. Ein Klick auf eine Regel zeigt nur die Dateien mit diesem Verstoß. So fällt auf, ob

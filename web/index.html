@@ -97,7 +97,7 @@
     <div class="card">
       <div class="batch-toolbar">
         <div class="batch-filters" id="batch-filters">
-          <button class="btn small active" data-bf="all">Alle</button>
+          <button class="btn small active" data-bf="all" title="Strg-Klick (Mac: ⌘-Klick) auf ein Ergebnis wählt mehrere aus">Alle</button>
           <button class="btn small" data-bf="ok">konform</button>
           <button class="btn small" data-bf="err">nicht konform</button>
           <button class="btn small" data-bf="warn">nicht geprüft</button>
@@ -123,17 +123,18 @@
           <tr class="b-filter" id="batch-colfilter">
             <td><input data-cf="nr" placeholder="z. B. 5-20" title="Nummer oder Bereich, z. B. 120 oder 100-200"></td>
             <td><input data-cf="path" placeholder="enthält…"></td>
-            <td><select data-cf="result">
-              <option value="all">alle</option><option value="ok">konform</option><option value="err">nicht konform</option>
-              <option value="warn">nicht geprüft</option><option value="none">keine E-Rechnung</option>
-              <option value="fail">nicht lesbar</option><option value="dup">doppelt</option></select></td>
-            <td><select data-cf="counts">
-              <option value="">alle</option><option value="e">mit Fehlern</option><option value="w">mit Warnungen</option>
-              <option value="i">mit Hinweisen</option><option value="0">ohne Meldungen</option></select></td>
+            <!-- Mehrfachauswahl: angehakte Werte gelten mit "oder" -->
+            <td><details class="msel" data-cf="result"><summary>alle</summary><div class="msel-list"><button type="button" class="msel-clear">Alle anzeigen</button>
+              <label><input type="checkbox" value="ok"> konform</label><label><input type="checkbox" value="err"> nicht konform</label>
+              <label><input type="checkbox" value="warn"> nicht geprüft</label><label><input type="checkbox" value="none"> keine E-Rechnung</label>
+              <label><input type="checkbox" value="fail"> nicht lesbar</label><label><input type="checkbox" value="dup"> doppelt</label></div></details></td>
+            <td><details class="msel" data-cf="counts"><summary>alle</summary><div class="msel-list"><button type="button" class="msel-clear">Alle anzeigen</button>
+              <label><input type="checkbox" value="e"> mit Fehlern</label><label><input type="checkbox" value="w"> mit Warnungen</label>
+              <label><input type="checkbox" value="i"> mit Hinweisen</label><label><input type="checkbox" value="0"> ohne Meldungen</label></div></details></td>
             <td><input data-cf="number" placeholder="enthält…"></td>
             <td class="b-range"><input type="date" data-cf="issueFrom" title="Rechnungsdatum ab"><input type="date" data-cf="issueTo" title="Rechnungsdatum bis"></td>
             <td><input data-cf="seller" placeholder="Name oder USt-IdNr." title="Name oder USt-IdNr. des Verkäufers enthält…"></td>
-            <td><select data-cf="profile"><option value="">alle</option></select></td>
+            <td><details class="msel" data-cf="profile"><summary>alle</summary><div class="msel-list"><button type="button" class="msel-clear">Alle anzeigen</button><div class="msel-opts"></div></div></details></td>
             <td class="b-range"><input type="number" step="any" data-cf="dueMin" placeholder="ab" title="Zu zahlen ab"><input type="number" step="any" data-cf="dueMax" placeholder="bis" title="Zu zahlen bis"></td>
             <td class="b-range"><input type="date" data-cf="dueFrom" title="Fällig ab"><input type="date" data-cf="dueTo" title="Fällig bis"></td>
           </tr></thead>
