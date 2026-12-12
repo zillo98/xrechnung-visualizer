@@ -31,6 +31,9 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
 - **Unterpositionen** (UBL `SubInvoiceLine`, CII `IncludedSubordinateTradeLineItem`, ZUGFeRD
   EXTENDED mit `ParentLineID`): als eingerückte Zeilen dargestellt, beliebig tief (siehe unten)
 - **Prüfbericht-Liste** mit Regel-Codes (BR-…, CII-…, PEPPOL-…), Filter nach Schweregrad
+- **Zurückweisungsgründe**: eine in der App bearbeitbare Liste von Fehlercodes legt fest, welche
+  Fehler eine Rechnung wirklich „nicht konform“ machen; Rechnungen, die nur andere Fehler haben,
+  gelten als „tolerierbar“ (siehe [unten](#zurückweisungsgründe))
 - **Erklärungen zu Prüfmeldungen**: Unter jeder Originalmeldung steht eine kurze deutsche
   Erläuterung (`web/rule-explanations.js`). Sie ist **inoffiziell** und ersetzt die
   Originalmeldung nicht; die verbindliche deutsche Fassung der EN 16931 ist die DIN EN 16931-1
@@ -98,7 +101,7 @@ Das Menü **Exportieren** speichert:
 | Export | Datei | Inhalt |
 |---|---|---|
 | Liste als CSV | `pruefung-<Start des Laufs>-liste.csv` | eine Zeile je Datei, für Excel |
-| Meldungen je Dokument als CSV | `…-meldungen.csv` | eine Zeile je Prüfmeldung (Fehler, Warnungen, Hinweise): Nr., Datei, Schweregrad, Code, Meldung, XPath-Pfad, Zeile |
+| Meldungen je Dokument als CSV | `…-meldungen.csv` | eine Zeile je Prüfmeldung (Fehler, Warnungen, Hinweise): Nr., Datei, Schweregrad, Code, Zurückweisungsgrund (ja/nein, nur bei Fehlern), Meldung, XPath-Pfad, Zeile |
 | Liste als JSON | `…-liste.json` | alles, was die App zum Wiederherstellen der Liste braucht |
 | Meldungen je Dokument als JSON | `…-meldungen.json` | alle Prüfmeldungen je Datei |
 | Prüfberichte + Listen als ZIP | `…-pruefberichte.zip` | den offiziellen HTML-Prüfbericht jeder Datei (`<Dateiname>-pruefbericht.html`, Unterordner bleiben erhalten) und die vier Dateien oben |
@@ -135,6 +138,55 @@ lassen sich auch einfach auf die Startseite ziehen.
 - Eingelesen werden nur Exporte dieser App, keine Berichte der KoSIT-Kommandozeile.
 
 ![Stapelprüfung](docs/10-stapelpruefung.png)
+
+### Zurückweisungsgründe
+
+Der Validator meldet jeden Regelverstoß als Fehler und empfiehlt dann, die Rechnung zurückzuweisen.
+Nicht jeder Fehler berechtigt aber dazu. Die Liste der **Zurückweisungsgründe** (Knopf oben rechts,
+Adresse `#/zurueckweisung`) legt fest, welche Fehlercodes zählen:
+
+| Ergebnis | Bedeutung |
+|---|---|
+| konform | keine Fehler |
+| tolerierbar | Fehler vorhanden, aber keiner steht auf der Liste |
+| nicht konform | mindestens ein Fehler steht auf der Liste |
+
+- **Einträge** sind genaue Codes (`BR-02`) oder Muster mit `*` (`cvc-*` für alle Schemafehler). Eine
+  **Ausnahme** nimmt einen einzelnen Code von einem Muster aus. Groß- und Kleinschreibung ist egal.
+  Warnungen und Hinweise sind nie ein Zurückweisungsgrund.
+- **Umstufen per Klick**: an jeder Fehlermeldung („Künftig tolerieren“ bzw. „Als Zurückweisungsgrund
+  aufnehmen“) und in der Stapelprüfung unter „Häufigste Regelverstöße“ (Spalte „Zurückweisungsgrund“).
+  Die Editor-Seite zeigt außerdem, welche Fehler der aktuellen Prüfung gerade toleriert werden.
+- **Wirkung sofort**: Statusbanner, Meldungsliste (Fehler getrennt in „Zurückweisungsgründe“ und
+  „Fehler ohne Zurückweisungsgrund“), Zähler, Filter, Sortierung und Exporte der Stapelprüfung richten
+  sich nach der aktuellen Liste, ohne erneute Prüfung. Das gilt auch für importierte Listen: Sie
+  werden nach der aktuellen Liste eingestuft, nicht nach der beim Export.
+- **Speicherort**: `einstellungen/zurueckweisungsgruende.json` im Projektordner (nicht im Repository).
+  Die Liste gilt damit für jeden Browser. Solange die Datei fehlt, gilt die Standardliste; „Auf
+  Standard zurücksetzen“ löscht die Datei. Exportieren/Importieren gibt die Liste als JSON weiter.
+- Der **offizielle Prüfbericht** bleibt unverändert: Er nennt weiter alle Fehler und empfiehlt die
+  Zurückweisung.
+
+**Standardliste** (`web/reject-defaults.js`), abgeleitet aus den BMF-Schreiben zur E-Rechnung:
+
+- **Formatfehler** (`cvc-*`, XML-Schema verletzt): Die Datei ist dann keine E-Rechnung im Sinne von
+  § 14 UStG, sondern eine „sonstige Rechnung“ (BMF-Schreiben vom 15.10.2025, Rn. 6a).
+- **Pflichtangaben** nach §§ 14 Abs. 4, 14a UStG: Fehlen sie oder sind sie rechnerisch
+  widersprüchlich, ist die Rechnung nicht ordnungsmäßig (Rn. 35a), und der Empfänger hat Anspruch auf
+  eine berichtigte Rechnung. Welche Felder welche Pflichtangabe tragen, steht in den „Empfehlungen zu
+  Pflichtangaben in einer E-Rechnung, Teil I“ von KoSIT/FeRD (Stand 25.07.2025). Aufgenommen sind die
+  Prüfregeln zu Name und Anschrift, Steuernummer/USt-IdNr., Rechnungsnummer, Datum, Menge und
+  Bezeichnung, Entgelt, Steuersatz, Steuerbetrag und Befreiungshinweis (u. a. `BR-02`, `BR-06`,
+  `BR-CO-14`, `BR-CO-17`, `BR-S-*`, `BR-DE-16`).
+- **Nicht enthalten** sind Regeln ohne Bezug zu einer Pflichtangabe, z. B. Leitweg-ID (`BR-DE-15`),
+  Zahlungsanweisungen (`BR-DE-1`), Kontaktangaben (`BR-DE-2`, `-5`, `-6`, `-7`), Codelisten (`BR-CL-…`)
+  und die Syntaxregeln `UBL-…`/`CII-…`. Sie sind umsatzsteuerlich unbeachtlich (Rn. 35a); ein
+  Zurückweisungsrecht bräuchte hier eine vertragliche Grundlage (z. B. vereinbartes Format XRechnung).
+
+Die Standardliste ist ein Vorschlag und **keine Rechtsberatung**. Die BMF-Schreiben nennen keine
+Regelcodes; die Zuordnung der Prüfregeln zu den Pflichtangaben stammt von dieser App. In der
+Übergangszeit nach § 27 Abs. 38 UStG darf der Rechnungssteller außerdem noch sonstige Rechnungen
+ausstellen (andere elektronische Formate nur mit Zustimmung des Empfängers).
 
 ### Unterpositionen
 
@@ -279,6 +331,8 @@ xrechnung-visualizer/
 ├─ tools/MakeZugferd.java     erzeugt Test-PDF (PDF/A-3b oder einfach) mit eingebetteter XML
 ├─ tools/MakePlainPdf.java    erzeugt ein reines Rechnungs-PDF ohne XML (keine E-Rechnung)
 ├─ web/                       Oberfläche (HTML/CSS/JS, ohne Frameworks)
+│  └─ reject-defaults.js      Standardliste der Zurückweisungsgründe
+├─ einstellungen/             eigene Liste der Zurückweisungsgründe (entsteht beim ersten Ändern, nicht im Repository)
 ├─ samples/                   Beispieldateien (CII, UBL, Gutschrift, Fehlerfall, ZUGFeRD-PDF)
 ├─ vendor/                    offizielle KoSIT-Komponenten (Apache-2.0)
 │  ├─ validator/              validator-1.6.3-standalone.jar

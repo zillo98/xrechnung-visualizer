@@ -6,6 +6,8 @@ tools/*.class
 
 # Laufzeitdaten und lokale Sicherungen
 work/
+# Eigene Einstellungen (z. B. Liste der Zurueckweisungsgruende)
+einstellungen/
 backup-*/
 
 # Original-Downloads der KoSIT-Komponenten (entpackt unter vendor/ enthalten)

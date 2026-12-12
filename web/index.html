@@ -19,10 +19,14 @@
         <span class="badge">Visualisierung v2026-12-03</span>
       </div>
     </div>
+    <button id="btn-reject" class="btn small brand-action" title="Liste der Fehlercodes, die eine Rechnung zurückweisbar machen – alle anderen Fehler gelten als tolerierbar">Zurückweisungsgründe <span class="pill" id="btn-reject-count"></span></button>
   </div>
 </header>
 
 <main>
+  <!-- Fehler beim Laden oder Speichern der Zurückweisungsgründe: in jeder Ansicht sichtbar -->
+  <div id="rj-error" class="dz-error" hidden></div>
+
   <!-- Dropzone -->
   <section id="dropzone" class="dropzone">
     <div class="dz-inner" id="dz-inner">
@@ -82,11 +86,12 @@
         <h3>Häufigste Regelverstöße</h3>
         <label class="br-opt"><input type="checkbox" id="batch-rules-warn"> Warnungen einbeziehen</label>
       </div>
-      <p class="batch-note">Gezählt werden die Dateien, in denen die Regel verletzt ist. Klick auf eine Zeile zeigt nur diese Dateien.</p>
+      <p class="batch-note">Gezählt werden die Dateien, in denen die Regel verletzt ist. Klick auf eine Zeile zeigt nur diese Dateien.
+        „Zurückweisungsgrund“ zeigt, ob der Fehler eine Rechnung „nicht konform“ macht (ja) oder als tolerierbar gilt (nein); ein Klick stuft ihn um.</p>
       <div class="tbl-wrap">
         <table class="tbl br-tbl" id="batch-rules">
           <thead><tr>
-            <th>Regel</th><th>Meldung</th><th class="r">Dateien</th><th class="r">Verkäufer</th><th class="r" title="Meldungen insgesamt">Vorkommen</th>
+            <th>Regel</th><th title="Steht der Fehlercode auf der Liste der Zurückweisungsgründe? Klick stuft ihn um.">Zurückweisungsgrund</th><th>Meldung</th><th class="r">Dateien</th><th class="r">Verkäufer</th><th class="r" title="Meldungen insgesamt">Vorkommen</th>
           </tr></thead>
           <tbody></tbody>
         </table>
@@ -99,7 +104,8 @@
         <div class="batch-filters" id="batch-filters">
           <button class="btn small active" data-bf="all" title="Strg-Klick (Mac: ⌘-Klick) auf ein Ergebnis wählt mehrere aus">Alle</button>
           <button class="btn small" data-bf="ok">konform</button>
-          <button class="btn small" data-bf="err">nicht konform</button>
+          <button class="btn small" data-bf="err" title="Mindestens ein Fehler steht auf der Liste der Zurückweisungsgründe">nicht konform</button>
+          <button class="btn small" data-bf="tol" title="Fehler vorhanden, aber keiner steht auf der Liste der Zurückweisungsgründe">tolerierbar</button>
           <button class="btn small" data-bf="warn">nicht geprüft</button>
           <button class="btn small" data-bf="none" title="PDF ohne eingebettete Rechnungsdaten">keine E-Rechnung</button>
           <button class="btn small" data-bf="fail">nicht lesbar</button>
@@ -125,7 +131,7 @@
             <td><input data-cf="path" placeholder="enthält…"></td>
             <!-- Mehrfachauswahl: angehakte Werte gelten mit "oder" -->
             <td><details class="msel" data-cf="result"><summary>alle</summary><div class="msel-list"><button type="button" class="msel-clear">Alle anzeigen</button>
-              <label><input type="checkbox" value="ok"> konform</label><label><input type="checkbox" value="err"> nicht konform</label>
+              <label><input type="checkbox" value="ok"> konform</label><label><input type="checkbox" value="err"> nicht konform</label><label><input type="checkbox" value="tol"> tolerierbar</label>
               <label><input type="checkbox" value="warn"> nicht geprüft</label><label><input type="checkbox" value="none"> keine E-Rechnung</label>
               <label><input type="checkbox" value="fail"> nicht lesbar</label><label><input type="checkbox" value="dup"> doppelt</label></div></details></td>
             <td><details class="msel" data-cf="counts"><summary>alle</summary><div class="msel-list"><button type="button" class="msel-clear">Alle anzeigen</button>
@@ -163,6 +169,72 @@
           <h3>Prüfmeldungen <span class="pill" id="bd-count"></span></h3>
           <div id="bd-msgs" class="validation"></div>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Zurückweisungsgründe bearbeiten (#/zurueckweisung) -->
+  <section id="reject-view" hidden>
+    <div class="batch-head">
+      <div>
+        <h2>Zurückweisungsgründe</h2>
+        <div id="rj-summary" class="batch-summary"></div>
+      </div>
+      <div class="batch-actions">
+        <button id="rj-export" class="btn small" title="Liste als JSON-Datei speichern, z. B. zum Weitergeben">Exportieren</button>
+        <button id="rj-import" class="btn small" title="Liste aus einer exportierten JSON-Datei laden; sie ersetzt die aktuelle Liste">Importieren…</button>
+        <button id="rj-reset" class="btn small" title="Eigene Liste verwerfen und die mitgelieferte Standardliste wiederherstellen">Auf Standard zurücksetzen</button>
+        <button id="rj-back" class="btn small">← Zurück</button>
+        <input type="file" id="rj-file" accept=".json,application/json" hidden>
+      </div>
+    </div>
+    <div class="card rj-intro">
+      <h3>Was die Liste bewirkt</h3>
+      <p>Der Validator meldet jeden Regelverstoß als Fehler. Nicht jeder Fehler berechtigt aber dazu, eine Rechnung zurückzuweisen.
+        Diese Liste legt fest, <strong>welche Fehlercodes ein Zurückweisungsgrund sind</strong>:</p>
+      <ul>
+        <li><span class="b-verdict err">nicht konform</span> – mindestens ein Fehler der Rechnung steht auf der Liste.</li>
+        <li><span class="b-verdict tol">tolerierbar</span> – die Rechnung hat Fehler, aber keiner steht auf der Liste.</li>
+      </ul>
+      <p>Ein Eintrag ist ein genauer Code (<code>BR-02</code>) oder ein Muster mit <code>*</code> (<code>cvc-*</code> für alle Schemafehler).
+        Eine <strong>Ausnahme</strong> nimmt einen einzelnen Code von einem Muster aus. Warnungen und Hinweise sind nie ein Zurückweisungsgrund.
+        Der offizielle Prüfbericht des KoSIT-Validators bleibt unverändert und empfiehlt bei jedem Fehler die Zurückweisung.</p>
+      <p class="batch-note"><strong>Standardliste:</strong> Formatfehler (die Datei ist dann keine E-Rechnung, BMF-Schreiben vom 15.10.2025, Rn. 6a) und
+        Prüfregeln zu den Pflichtangaben nach §§ 14 Abs. 4, 14a UStG (Zuordnung nach den Empfehlungen von KoSIT/FeRD, Stand 25.07.2025).
+        Nicht enthalten sind Regeln ohne Bezug zu einer Pflichtangabe, etwa Leitweg-ID, Zahlungsanweisungen oder Kontaktangaben der XRechnung;
+        sie sind umsatzsteuerlich unbeachtlich (Rn. 35a) und geben ohne vertragliche Vereinbarung keinen Zurückweisungsgrund.
+        Die Liste ist ein Vorschlag und keine Rechtsberatung – bitte mit der Steuerberatung abstimmen und an eigene Verträge anpassen.</p>
+    </div>
+
+    <!-- Fehler der aktuellen Prüfung, die als tolerierbar gelten -->
+    <div class="card" id="rj-tol-card" hidden>
+      <h3>Tolerierte Fehler der aktuellen Prüfung</h3>
+      <p class="batch-note">Diese Fehlercodes kommen in der geöffneten Rechnung bzw. der Stapelprüfung vor und stehen nicht auf der Liste.</p>
+      <div class="tbl-wrap">
+        <table class="tbl rj-tbl" id="rj-tol">
+          <thead><tr><th>Code</th><th>Meldung</th><th class="r">Dateien</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Liste</h3>
+      <form id="rj-add" class="rj-add">
+        <input id="rj-code" required maxlength="120" placeholder="Fehlercode oder Muster, z. B. BR-DE-15 oder BR-CL-*" aria-label="Fehlercode oder Muster">
+        <select id="rj-kind" aria-label="Art des Eintrags" title="Ausnahme: der Code gilt trotz eines passenden Musters als tolerierbar">
+          <option value="reject">Zurückweisungsgrund</option>
+          <option value="except">Ausnahme von einem Muster</option>
+        </select>
+        <input id="rj-note" maxlength="500" placeholder="Begründung (optional)" aria-label="Begründung">
+        <button class="btn primary small">Hinzufügen</button>
+        <input type="search" id="rj-search" class="batch-search" placeholder="Liste durchsuchen…" aria-label="Liste durchsuchen">
+      </form>
+      <div class="tbl-wrap">
+        <table class="tbl rj-tbl" id="rj-table">
+          <thead><tr><th>Code / Muster</th><th>Bedeutung</th><th>Begründung</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
       </div>
     </div>
   </section>
@@ -328,6 +400,7 @@
 </footer>
 
 <script src="rule-explanations.js"></script>
+<script src="reject-defaults.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -159,8 +159,61 @@ public class XRechnungViewer {
             }
             case "/api/analyze" -> analyze(ex);
             case "/api/attachment" -> attachment(ex);
+            case "/api/reject-list" -> rejectList(ex);
             default -> sendJson(ex, 404, err("Unbekannter Endpunkt"));
         }
+    }
+
+    /**
+     * Liste der Zurueckweisungsgruende (Fehlercodes, die eine Rechnung zurueckweisbar machen).
+     * Die Oberflaeche pflegt und wertet sie aus; der Server bewahrt sie nur als Datei im
+     * Projektordner auf, damit sie fuer jeden Browser gilt und sich weitergeben laesst.
+     * GET liefert die Datei (204 = noch keine eigene Liste, die Oberflaeche nimmt die Standardliste),
+     * PUT ersetzt sie, DELETE entfernt sie (zurueck zur Standardliste).
+     */
+    static final Object REJECT_LOCK = new Object();
+    static final int REJECT_MAX_BYTES = 512 * 1024;
+
+    static void rejectList(HttpExchange ex) throws Exception {
+        Path f = home.resolve("einstellungen/zurueckweisungsgruende.json");
+        String method = ex.getRequestMethod();
+        if ("GET".equals(method)) {
+            byte[] data;
+            synchronized (REJECT_LOCK) { data = Files.isRegularFile(f) ? Files.readAllBytes(f) : null; }
+            // 204 statt 404: der Normalfall "keine eigene Liste" soll im Browser nicht als Fehler erscheinen
+            if (data == null) { ex.getResponseHeaders().set("Cache-Control", "no-store"); ex.sendResponseHeaders(204, -1); }
+            else send(ex, 200, "application/json; charset=utf-8", data);
+            return;
+        }
+        if (!"PUT".equals(method) && !"DELETE".equals(method)) { sendJson(ex, 405, err("GET, PUT oder DELETE erwartet")); return; }
+        if (!UPLOAD_HEADER_VALUE.equals(ex.getRequestHeaders().getFirst(UPLOAD_HEADER))) {
+            sendJson(ex, 403, err("Ändern nur über die Oberfläche des XRechnung Viewers erlaubt."));
+            return;
+        }
+        if ("DELETE".equals(method)) {
+            synchronized (REJECT_LOCK) { Files.deleteIfExists(f); }
+            sendJson(ex, 200, Map.of("ok", true));
+            return;
+        }
+        byte[] body = ex.getRequestBody().readNBytes(REJECT_MAX_BYTES + 1);
+        if (body.length > REJECT_MAX_BYTES) { sendJson(ex, 413, err("Liste größer als 512 KB")); return; }
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(body)).toString().strip();
+        } catch (java.nio.charset.CharacterCodingException e) {
+            sendJson(ex, 400, err("Liste ist kein gültiges UTF-8"));
+            return;
+        }
+        // Inhalt prueft und deutet die Oberflaeche; hier nur grob: ein JSON-Objekt als Text
+        if (!text.startsWith("{") || !text.endsWith("}")) { sendJson(ex, 400, err("JSON-Objekt erwartet")); return; }
+        synchronized (REJECT_LOCK) {
+            Files.createDirectories(f.getParent());
+            Path tmp = f.resolveSibling(f.getFileName() + ".tmp");
+            Files.writeString(tmp, text + "\n", StandardCharsets.UTF_8);
+            // erst vollstaendig schreiben, dann ersetzen: kein halber Stand bei einem Abbruch
+            Files.move(tmp, f, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        sendJson(ex, 200, Map.of("ok", true));
     }
 
     static void analyze(HttpExchange ex) throws Exception {

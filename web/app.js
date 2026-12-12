@@ -24,6 +24,7 @@
     batchInfo: $("#batch-info"), colFilter: $("#batch-colfilter"), pagers: $$(".b-pager"),
     batchDoc: $("#batch-doc"), bdStatus: $("#bd-status"), bdKv: $("#bd-kv"), bdMsgs: $("#bd-msgs"), bdCount: $("#bd-count"),
     dzBatch: $("#dz-batch"), importInput: $("#import-input"), attachInput: $("#attach-input"), btnImport: $("#btn-import"),
+    rejectView: $("#reject-view"), rejectBody: $("#rj-table tbody"), rejectCount: $("#btn-reject-count"),
   };
 
   // batch: laufende/letzte Stapelprüfung (null = keine Liste); item: geöffnete Zeile der Liste
@@ -102,6 +103,162 @@
   /* ------------------------------ Helpers ------------------------------ */
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  /* ----------------------- Zurückweisungsgründe ------------------------ */
+
+  /* Liste der Fehlercodes, die eine Rechnung zurückweisbar machen. Fehler, die nicht auf der Liste
+     stehen, gelten als tolerierbar: Hat eine Rechnung nur solche, lautet das Ergebnis "tolerierbar"
+     statt "nicht konform". Einträge sind genaue Codes oder Muster mit * (z. B. cvc-*); Groß- und
+     Kleinschreibung spielt keine Rolle. Ein genauer Code geht einem Muster vor; als Ausnahme
+     (except) nimmt er einen einzelnen Code von einem Muster aus. Die Liste liegt als Datei beim lokalen Server
+     (einstellungen/zurueckweisungsgruende.json); ohne Datei gilt die Standardliste aus
+     reject-defaults.js. Der offizielle Prüfbericht des Validators bleibt davon unberührt. */
+  const REJECT_FORMAT = "xrechnung-viewer/zurueckweisungsgruende";
+  const REJECT_MAX = 5000;
+  const reject = { entries: [], custom: false, exact: new Map(), patterns: [], cache: new Map(), status: "", error: "" };
+
+  // Beliebige Eingabe (Datei, Import, Standardliste) in saubere Einträge { code, note } bringen
+  function rejectEntries(raw) {
+    const seen = new Set(), out = [];
+    for (const x of Array.isArray(raw) ? raw : []) {
+      const code = String((typeof x === "string" ? x : x?.code) ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+      const key = code.toLowerCase();
+      if (!code || seen.has(key) || out.length >= REJECT_MAX) continue;
+      seen.add(key);
+      const e = { code, note: String((typeof x === "string" ? "" : x?.note) ?? "").replace(/\s+/g, " ").trim().slice(0, 500) };
+      if (x?.except === true && !code.includes("*")) e.except = true;   // Ausnahmen nur für genaue Codes
+      out.push(e);
+    }
+    return out;
+  }
+  const rejectDefaults = () => rejectEntries(window.RejectDefaults?.entries);
+
+  function rejectCompile() {
+    reject.exact = new Map();
+    reject.patterns = [];
+    reject.cache = new Map();
+    for (const e of reject.entries) {
+      if (!e.code.includes("*")) { reject.exact.set(e.code.toLowerCase(), e); continue; }
+      const re = new RegExp("^" + e.code.split("*").map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$", "i");
+      reject.patterns.push({ entry: e, re });
+    }
+  }
+
+  // Eintrag der Liste, der für diesen Code gilt (genauer Code vor Muster), sonst null.
+  // Ein Eintrag mit except ist eine Ausnahme: der Code ist dann kein Zurückweisungsgrund.
+  function rejectHit(code) {
+    const key = String(code ?? "").toLowerCase();
+    if (!key) return null;
+    let hit = reject.cache.get(key);
+    if (hit === undefined) {
+      hit = reject.exact.get(key) || reject.patterns.find((p) => p.re.test(key))?.entry || null;
+      reject.cache.set(key, hit);
+    }
+    return hit;
+  }
+  const isRejectCode = (code) => { const hit = rejectHit(code); return !!hit && !hit.except; };
+  const rejectPattern = (code) => reject.patterns.find((p) => p.re.test(String(code ?? "").toLowerCase()))?.entry || null;
+
+  function rejectSet(entries, custom) {
+    reject.entries = entries;
+    reject.custom = custom;
+    rejectCompile();
+  }
+  rejectSet(rejectDefaults(), false);   // gilt, bis die gespeicherte Liste geladen ist
+
+  const rejectJson = () => JSON.stringify({ format: REJECT_FORMAT, version: 1, saved: new Date().toISOString(),
+    entries: reject.entries }, null, 2) + "\n";
+
+  // JSON-Text einer Liste lesen (Datei des Servers oder Import); wirft bei fremdem Inhalt
+  function rejectParse(text) {
+    let j;
+    try { j = JSON.parse(text); } catch { throw new Error("keine gültige JSON-Datei"); }
+    if (j?.format !== REJECT_FORMAT) throw new Error("keine Liste der Zurückweisungsgründe dieses Viewers");
+    if (j.version !== 1) throw new Error(`Version ${j.version} wird nicht unterstützt`);
+    if (!Array.isArray(j.entries)) throw new Error("Einträge fehlen");
+    return rejectEntries(j.entries);
+  }
+
+  async function rejectLoad() {
+    try {
+      const r = await fetch("/api/reject-list");
+      if (r.status === 204 || r.status === 404) return;   // keine eigene Liste (404: älterer Server): Standardliste bleibt
+      if (!r.ok) throw new Error(`Server antwortet mit ${r.status}`);
+      rejectSet(rejectParse(await r.text()), true);
+    } catch (e) {
+      reject.error = `Die gespeicherte Liste konnte nicht gelesen werden (${e.message}). Es gilt die Standardliste; `
+        + "die Datei bleibt unverändert, bis hier etwas geändert wird.";
+    }
+    rejectApplied();
+  }
+
+  // Speichern nacheinander, damit bei schnellen Änderungen der letzte Stand gewinnt
+  let rejectSaving = Promise.resolve();
+  function rejectSave(reset) {
+    reject.status = "Speichere…";
+    reject.error = "";
+    const body = reset ? null : rejectJson();
+    rejectSaving = rejectSaving.then(async () => {
+      try {
+        const r = await fetch("/api/reject-list", { method: reset ? "DELETE" : "PUT",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "XRechnungViewer" }, body });
+        if (!r.ok) throw new Error(r.status === 404 ? "der laufende Server kennt die Liste noch nicht – bitte neu bauen und starten" : `Server antwortet mit ${r.status}`);
+        reject.status = reset ? "Standardliste wiederhergestellt." : `Gespeichert um ${new Date().toLocaleTimeString("de-DE")}.`;
+      } catch (e) {
+        reject.status = "";
+        reject.error = `Speichern fehlgeschlagen: ${e.message}. Die Änderung gilt nur, bis die Seite neu geladen wird.`;
+      }
+      renderRejectHead();
+    });
+  }
+
+  // Liste geändert: speichern und alles, was vom Ergebnis abhängt, neu einstufen
+  function rejectChanged() {
+    reject.custom = true;
+    rejectCompile();
+    rejectSave(false);
+    rejectApplied();
+  }
+
+  function rejectAdd(code, note, except) {
+    const [e] = rejectEntries([{ code, note, except }]);
+    if (!e) return false;
+    const old = reject.entries.find((x) => x.code.toLowerCase() === e.code.toLowerCase());
+    if (old) { if (e.note) old.note = e.note; if (e.except) old.except = true; else delete old.except; }
+    else reject.entries.push(e);
+    rejectChanged();
+    return true;
+  }
+
+  // Einen Code umstufen: Zurückweisungsgrund <-> tolerierbar. Fällt er unter ein Muster, entsteht
+  // bzw. verschwindet eine Ausnahme; sonst kommt er auf die Liste oder wird heruntergenommen.
+  function rejectToggle(code) {
+    const exact = reject.exact.get(String(code).toLowerCase());
+    if (exact) {
+      // Eintrag entfernen; bleibt der Code danach über ein Muster Zurückweisungsgrund, stattdessen Ausnahme
+      if (!exact.except && rejectPattern(code)) { exact.except = true; exact.note = ""; rejectChanged(); }
+      else rejectRemove(code);
+    } else if (rejectPattern(code)) rejectAdd(code, "", true);
+    else rejectAdd(code, "");
+  }
+
+  function rejectRemove(code) {
+    const key = String(code).toLowerCase();
+    const n = reject.entries.length;
+    reject.entries = reject.entries.filter((x) => x.code.toLowerCase() !== key);
+    if (reject.entries.length !== n) rejectChanged();
+  }
+
+  // Ergebnis einer Datei mit Fehlern: zurückweisbar, wenn mindestens ein Fehlercode auf der Liste steht
+  function errorVerdict(codes) {
+    const hits = [...new Set(codes)].filter(isRejectCode);
+    // ohne bekannte Fehlercodes (z. B. alter Import) nicht als tolerierbar ausgeben
+    if (hits.length || !codes.length) {
+      return { cls: "err", icon: "✕", title: "Nicht konform – Zurückweisungsgrund liegt vor", short: "nicht konform", rejects: hits };
+    }
+    return { cls: "tol", icon: "≈", title: "Regelverstöße ohne Zurückweisungsgrund – tolerierbar", short: "tolerierbar", rejects: [] };
+  }
+  const errorCodes = (msgs) => (msgs || []).filter((x) => x.severity === "error").map((x) => ruleKey(x.code, x.text));
 
   // digits: höchste Zahl an Nachkommastellen (Einzelpreise dürfen mehr als zwei haben)
   function money(v, cur, digits = 2) {
@@ -402,7 +559,8 @@
     if (!v.scenario) return { cls: "warn", icon: "?", title: "Nicht geprüft – kein Prüfszenario für dieses Profil", short: "nicht geprüft" };
     // Bei reiner EN 16931 (Szenario "EN16931 (CII)" usw.) laufen die XRechnung-Regeln nicht mit
     if (errs === 0) return { cls: "ok", icon: "✓", title: CONFORM_TITLE[m.header?.profile] || "Konform zur EN 16931", short: "konform" };
-    return { cls: "err", icon: "✕", title: "Nicht konform – Dokument zurückweisen", short: "nicht konform" };
+    // Fehler vorhanden: nach der Liste der Zurückweisungsgründe "nicht konform" oder "tolerierbar"
+    return errorVerdict(errorCodes(v.messages));
   }
 
   function renderStatus(m, v, res) {
@@ -411,7 +569,8 @@
     const { cls, icon, title } = verdict(m, v);
 
     const parts = [];
-    if (errs) parts.push(`${errs} Fehler`);
+    const rej = errorCodes(v.messages).filter(isRejectCode).length;
+    if (errs) parts.push(`${errs} Fehler (${rej ? `${rej} mit Zurückweisungsgrund` : "kein Zurückweisungsgrund"})`);
     if (warns) parts.push(`${warns} Warnung${warns === 1 ? "" : "en"}`);
     if (infos) parts.push(`${infos} Hinweis${infos === 1 ? "" : "e"}`);
     const counts = parts.length ? parts.join(" · ") : (v.scenario ? "keine Auffälligkeiten" : "keine Regelprüfung");
@@ -695,24 +854,27 @@
         : "Keine Regelprüfung durchgeführt – für dieses Profil gibt es kein Prüfszenario (siehe Hinweis oben)."}</div>`;
       return;
     }
-    el.validation.innerHTML = valGroupsHtml(msgs, state.filter, true);
+    redrawMsgs(el.validation, valGroupsHtml(msgs, state.filter, true));
   }
 
-  // Meldungen nach Schweregrad gruppiert; withGoto: Sprung in den XML-Quelltext anbieten
+  // Meldungen gruppiert: Fehler getrennt nach der Liste der Zurückweisungsgründe, dann Warnungen
+  // und Hinweise; withGoto: Sprung in den XML-Quelltext anbieten
   function valGroupsHtml(msgs, filter, withGoto) {
+    const isRej = (m) => isRejectCode(ruleKey(m.code, m.text));
     const groups = [
-      ["error", "Fehler", "Das Dokument ist zurückzuweisen (EN 16931 / XRechnung-Regelwerk)."],
-      ["warning", "Warnungen", "Empfehlungen – das Dokument bleibt formal gültig."],
-      ["information", "Hinweise", "Zusätzliche Informationen zur Rechnung."],
+      ["error", "error", "Zurückweisungsgründe", "Fehler, die auf der Liste der Zurückweisungsgründe stehen.", isRej],
+      ["error", "tol", "Fehler ohne Zurückweisungsgrund", "Regelverstöße, die nicht auf der Liste stehen – tolerierbar.", (m) => !isRej(m)],
+      ["warning", "warning", "Warnungen", "Empfehlungen – das Dokument bleibt formal gültig.", () => true],
+      ["information", "information", "Hinweise", "Zusätzliche Informationen zur Rechnung.", () => true],
     ];
-    return groups.map(([sev, title, desc]) => {
-      const list = msgs.filter((m) => m.severity === sev);
+    return groups.map(([sev, cls, title, desc, test]) => {
+      const list = msgs.filter((m) => m.severity === sev && test(m));
       if (!list.length) return "";
       const shown = filter === "all" || filter === sev;
       if (!shown) return "";
-      return `<div class="val-group sev-${sev}">
+      return `<div class="val-group sev-${cls}">
         <div class="val-group-head">${esc(title)}<span class="vg-count">${list.length} · ${esc(desc)}</span></div>
-        ${list.map((m) => `<div class="val-item" data-open="0">
+        ${list.map((m) => `<div class="val-item" data-open="0" data-key="${esc(msgKey(m))}">
           <div class="val-item-head">
             <span class="val-code">${dash(m.code)}</span>
             <span class="val-name">${esc(shortText(m.text))}</span>
@@ -722,11 +884,45 @@
             <div>${esc(m.text || "")}</div>
             ${m.path ? `<div class="val-path">Pfad: <code>${esc(m.path)}</code></div>` : ""}
             ${m.line && withGoto ? `<button class="btn small val-goto" data-line="${esc(m.line)}">Zur Stelle im XML (Zeile ${esc(m.line)}${m.column ? `, Spalte ${esc(m.column)}` : ""}) →</button>` : ""}
+            ${sev === "error" ? rejectInfo(m) : ""}
             ${ruleInfo(m)}
           </div>
         </div>`).join("")}
       </div>`;
     }).join("") || `<div class="val-empty">Keine Einträge für diesen Filter.</div>`;
+  }
+
+  // Kennung einer Meldung, um aufgeklappte Meldungen nach dem Neuzeichnen wieder zu öffnen
+  const msgKey = (m) => [m.severity, m.code, m.pos, m.path, m.line].map((x) => x ?? "").join("|");
+
+  // Einstufung eines Fehlers nach der Liste, mit Knopf zum Umstufen
+  function rejectInfo(m) {
+    if (!m.code) return "";
+    const hit = rejectHit(m.code), on = !!hit && !hit.except;
+    const code = `<code>${esc(m.code)}</code>`, note = hit?.note ? ` – ${esc(hit.note)}` : "";
+    let text;
+    if (!hit) text = `<b>Kein Zurückweisungsgrund:</b> ${code} steht nicht auf der Liste.`;
+    else if (hit.except) text = `<b>Kein Zurückweisungsgrund:</b> ${code} ist als Ausnahme von einem Muster eingetragen${note}.`;
+    else if (hit.code.includes("*")) text = `<b>Zurückweisungsgrund</b> über das Muster <code>${esc(hit.code)}</code>${note}.`;
+    else text = `<b>Zurückweisungsgrund:</b> ${code} steht auf der Liste${note}.`;
+    return `<div class="val-reject${on ? " on" : ""}"><span>${text}</span>
+      <button class="btn small" data-rj-toggle="${esc(m.code)}">${on ? "Künftig tolerieren" : "Als Zurückweisungsgrund aufnehmen"}</button>
+      <button class="btn small" data-go="#/zurueckweisung">Liste bearbeiten</button></div>`;
+  }
+
+  // Klicks in einer Meldungsliste, die die Liste der Zurückweisungsgründe betreffen
+  function rejectClick(e) {
+    const toggle = e.target.closest("[data-rj-toggle]"), nav = e.target.closest("[data-go]");
+    if (toggle) rejectToggle(toggle.dataset.rjToggle);
+    else if (nav) openReject();
+    return !!(toggle || nav);
+  }
+
+  // Meldungsliste neu zeichnen und aufgeklappte Meldungen offen lassen
+  function redrawMsgs(box, html) {
+    const open = new Set($$(".val-item.open", box).map((x) => x.dataset.key));
+    box.innerHTML = html;
+    $$(".val-item", box).forEach((x) => { if (open.has(x.dataset.key)) { x.classList.add("open"); x.dataset.open = "1"; } });
   }
 
   // Meldung auf-/zuklappen (Klick auf die Kopfzeile)
@@ -800,6 +996,7 @@
     el.batch.hidden = name !== "batch";
     el.batchDoc.hidden = name !== "doc";
     el.result.hidden = name !== "result";
+    el.rejectView.hidden = name !== "reject";
   }
 
   function go(hash) {
@@ -815,6 +1012,7 @@
     if (m && b) { openItem(b, Number(m[1])); return; }
     if (h === "#/liste" && b) { showBatch(); return; }
     if (h === "#/rechnung" && state.res && !state.item) { showView("result"); return; }
+    if (h === "#/zurueckweisung") { showReject(); return; }
     // unbekannte Adresse oder Zustand verloren (z. B. nach dem Neuladen): Startseite
     if (h) history.replaceState(null, "", location.pathname + location.search);
     showStart();
@@ -853,7 +1051,7 @@
   const PAGE_SIZES = [50, 100, 250, 500];
   const COLL = new Intl.Collator("de", { numeric: true, sensitivity: "base" });
   const SEV_LABEL = { error: "Fehler", warning: "Warnung", information: "Hinweis" };
-  const CLS_SET = new Set(["ok", "err", "warn", "none"]);
+  const CLS_SET = new Set(["ok", "err", "tol", "warn", "none"]);
   const fmtInt = (n) => Number(n || 0).toLocaleString("de-DE");
 
   function discardBatch() {
@@ -918,7 +1116,7 @@
       // results: angehakte Ergebnisse (leer = alle), cols: Spaltenfilter
       view: { results: new Set(), rule: null, query: "", sort: null, cols: {}, page: 0, pageSize: 100 },
       filterFn: null, order: null, visible: null, dirty: true, rowMap: new Map(), scrollY: 0,
-      counts: { done: 0, ok: 0, err: 0, warn: 0, none: 0, fail: 0, dup: 0 },
+      counts: { done: 0, ok: 0, err: 0, tol: 0, warn: 0, none: 0, fail: 0, dup: 0 },
       dupGroups: new Map(),  // Nummer + USt-IdNr. bzw. Name des Verkäufers -> Gruppe gleicher Rechnungen
       rules: new Map(),      // Regel -> { code, severity, label, files, count, sellers }
       profiles: new Set(), strings: new Map(), rulesAll: false,
@@ -1027,8 +1225,45 @@
   function countItem(b, it) {
     const c = b.counts;
     c.done++;
+    it.counted = true;
     if (it.status === "failed") c.fail++;
     else if (CLS_SET.has(it.cls)) c[it.cls]++;
+  }
+
+  // Ergebnis einer Zeile mit Fehlern aus ihren Fehlercodes bestimmen (nach geänderter Liste, nach Import)
+  function classifyItem(it) {
+    if (it.status !== "done" || (it.cls !== "err" && it.cls !== "tol")) return;
+    const vd = errorVerdict((it.codes || []).filter((c) => c.severity === "error").map((c) => c.code));
+    it.cls = vd.cls;
+    it.verdict = vd.short;
+  }
+
+  function reclassifyBatch(b) {
+    for (const it of b.items) {
+      const old = it.cls;
+      classifyItem(it);
+      if (it.cls !== old && it.counted) { b.counts[old]--; b.counts[it.cls]++; }
+    }
+    if (b.view.sort?.key === "verdict" && !b.running) sortBatch(b);
+    b.dirty = true;
+  }
+
+  // Liste der Zurückweisungsgründe geladen oder geändert: Zähler, offene Rechnung, Stapelliste
+  // und Editor nachziehen
+  function rejectApplied(keepTable) {
+    el.rejectCount.textContent = reject.entries.length;
+    const res = state.res;
+    if (res && res.kind !== "pdf" && res.validation) {
+      renderStatus(res.model, res.validation, res);
+      renderValidation(res.validation);
+    }
+    const b = state.batch;
+    if (b) {
+      reclassifyBatch(b);
+      if (!el.batch.hidden) renderBatch(b);
+      if (!el.batchDoc.hidden && state.item) renderBatchDoc(b, state.item);
+    }
+    if (el.rejectView.hidden || keepTable) renderRejectHead(); else renderReject();
   }
 
   function noteProfile(b, it) {
@@ -1170,7 +1405,7 @@
     return b.visible.filter((it) => it.status === "done" || it.status === "failed");
   }
 
-  const VERDICT_RANK = { err: 0, none: 1, warn: 2, ok: 3 };
+  const VERDICT_RANK = { err: 0, tol: 1, none: 2, warn: 3, ok: 4 };
   const SORT_KEYS = {
     nr: (it) => it.nr,
     path: (it) => it.path,
@@ -1271,13 +1506,23 @@
       ? `<span class="b-dup" title="${esc("Gleiche Rechnungsnummer und gleicher Verkäufer wie:\n" + dupList(it, (d) => `Nr. ${d.nr}: ${d.path}`, "\n"))}">doppelt</span>`
       : "";
     return `${nr}${name}
-      <td class="b-res"><span class="b-verdict ${it.cls}" title="${esc(it.scenario || it.message || "")}">${esc(it.verdict)}</span>
+      <td class="b-res"><span class="b-verdict ${it.cls}" title="${esc(verdictTip(it))}">${esc(it.verdict)}</span>
         ${it.pdfIssues ? `<span class="b-pdf" title="Auffälligkeiten im PDF-Container">PDF: ${it.pdfIssues}</span>` : ""}${dup}</td>
       <td class="r">${counts}</td>
       <td title="${esc(it.number || "")}">${esc(it.number || "–")}</td>
       <td title="${esc(plainDate(it.issueDate) || "")}">${fmtDate(it.issueDate) || "–"}</td>
       <td title="${esc([it.seller, it.sellerVat].filter(Boolean).join("\n"))}">${esc(it.seller || "–")}</td><td title="${esc(it.profile || "")}">${esc(it.profile || "–")}</td>
       <td class="r">${money(it.due, it.currency)}</td><td>${fmtDate(it.dueDate) || "–"}</td>`;
+  }
+
+  // Fehlercodes einer Zeile, die auf der Liste der Zurückweisungsgründe stehen
+  const rejectCodesOf = (it) => (it.codes || []).filter((c) => c.severity === "error" && isRejectCode(c.code)).map((c) => c.code);
+  function verdictTip(it) {
+    const lines = [];
+    if (it.cls === "err" && it.errors) lines.push("Zurückweisungsgründe: " + (rejectCodesOf(it).join(", ") || "Fehlercodes unbekannt"));
+    if (it.cls === "tol") lines.push("Fehler vorhanden, aber keiner steht auf der Liste der Zurückweisungsgründe");
+    lines.push(it.scenario || it.message || "");
+    return lines.filter(Boolean).join("\n");
   }
 
   // Eine Zeile nachziehen, falls sie auf der aktuellen Seite steht
@@ -1298,7 +1543,8 @@
     const parts = [
       `${fmtInt(b.items.length)} Dateien`,
       `<span class="b-sum ok">${fmtInt(c.ok)} konform</span>`,
-      `<span class="b-sum err">${fmtInt(c.err)} nicht konform</span>`,
+      `<span class="b-sum err" title="Mindestens ein Fehler steht auf der Liste der Zurückweisungsgründe">${fmtInt(c.err)} nicht konform</span>`,
+      `<span class="b-sum tol" title="Fehler vorhanden, aber keiner steht auf der Liste der Zurückweisungsgründe">${fmtInt(c.tol)} tolerierbar</span>`,
       `<span class="b-sum warn">${fmtInt(c.warn)} nicht geprüft</span>`,
     ];
     if (c.none) parts.push(`<span class="b-sum none" title="PDF ohne eingebettete Rechnungsdaten">${fmtInt(c.none)} keine E-Rechnung</span>`);
@@ -1490,14 +1736,122 @@
       const sellers = [...r.sellers].sort((x, y) => COLL.compare(x, y));
       return `<tr class="br-row${b.view.rule === r.code ? " active" : ""}" data-rule="${esc(r.code)}">
         <td><span class="br-code sev-${r.severity}">${esc(r.code)}</span></td>
+        <td>${ruleRejectCell(r)}</td>
         <td class="br-label" title="${esc(r.label)}"><span>${esc(r.label)}</span></td>
         <td class="r">${fmtInt(r.files)}</td>
         <td class="r" title="${esc(sellers.slice(0, 50).join("\n") + (sellers.length > 50 ? "\n…" : ""))}">${fmtInt(sellers.length)}</td>
         <td class="r">${fmtInt(r.count)}</td></tr>`;
-    }).join("") : `<tr><td colspan="5" class="b-wait">Keine Fehler${withWarn ? " oder Warnungen" : ""} in den geprüften Dateien.</td></tr>`;
+    }).join("") : `<tr><td colspan="6" class="b-wait">Keine Fehler${withWarn ? " oder Warnungen" : ""} in den geprüften Dateien.</td></tr>`;
     const more = $("#batch-rules-more");
     more.hidden = list.length <= RULES_TOP;
     more.textContent = b.rulesAll ? `Nur die ${RULES_TOP} häufigsten` : `Alle ${list.length} Regeln anzeigen`;
+  }
+
+  // Spalte "Zurückweisungsgrund" der Regelstatistik: Klick stuft den Code um
+  function ruleRejectCell(r) {
+    if (r.severity !== "error") return `<span class="br-na" title="Nur Fehler können Zurückweisungsgründe sein">–</span>`;
+    const hit = rejectHit(r.code), on = !!hit && !hit.except;
+    const why = !hit ? "Steht nicht auf der Liste der Zurückweisungsgründe"
+      : hit.except ? "Als Ausnahme von einem Muster eingetragen"
+      : hit.code.includes("*") ? `Über das Muster ${hit.code} auf der Liste` : "Steht auf der Liste der Zurückweisungsgründe";
+    return `<button class="btn small br-rej${on ? " on" : ""}" data-rj-toggle="${esc(r.code)}"
+      title="${esc(why)} – Klick stuft um">${on ? "ja" : "nein"}</button>`;
+  }
+
+  /* ------------------ Zurückweisungsgründe bearbeiten ------------------- */
+
+  // Editor unter #/zurueckweisung; "Zurück" führt in die Ansicht, aus der er geöffnet wurde
+  function openReject() {
+    if (location.hash === "#/zurueckweisung") return;
+    if (state.batch && !el.batch.hidden) state.batch.scrollY = window.scrollY;
+    state.rejectFrom = true;
+    go("#/zurueckweisung");
+  }
+
+  function showReject() {
+    showView("reject");
+    renderReject();
+    window.scrollTo({ top: 0 });
+  }
+
+  function closeReject() {
+    if (state.rejectFrom) { state.rejectFrom = false; history.back(); return; }
+    go(state.batch ? "#/liste" : state.res && !state.item ? "#/rechnung" : "");
+  }
+
+  function renderRejectHead() {
+    const n = reject.entries.length;
+    $("#rj-summary").innerHTML = `${fmtInt(n)} ${n === 1 ? "Eintrag" : "Einträge"} · `
+      + (reject.custom ? "eigene Liste, gespeichert in <code>einstellungen/zurueckweisungsgruende.json</code>" : "Standardliste (unverändert)")
+      + (reject.status ? `<span class="b-meta">${esc(reject.status)}</span>` : "");
+    const err = $("#rj-error");
+    err.hidden = !reject.error;
+    err.textContent = reject.error;
+  }
+
+  // Bedeutung eines Eintrags: Erklärung der Regel bzw. Hinweis, was ein Muster erfasst
+  function rejectMeaning(e) {
+    if (/^[^*]+\*$/.test(e.code)) return `Alle Fehlercodes, die mit „${e.code.slice(0, -1)}“ beginnen.`;
+    if (e.code.includes("*")) return "Alle Fehlercodes, die auf das Muster passen (* steht für beliebige Zeichen).";
+    // Codes sind groß geschrieben (BR-…), Schemafehler klein (cvc-…): bei abweichender Eingabe beides versuchen
+    const info = window.RuleInfo?.explain(e.code, "") || window.RuleInfo?.explain(e.code.toUpperCase(), "");
+    return info?.detail || info?.family || "";
+  }
+
+  // Fehlercodes der aktuellen Prüfung (Stapelliste und geöffnete Rechnung), die als tolerierbar gelten
+  function toleratedNow() {
+    const out = new Map();
+    for (const r of state.batch?.rules.values() || []) {
+      if (r.severity === "error" && r.files && !isRejectCode(r.code)) out.set(r.code, { code: r.code, label: r.label, files: r.files });
+    }
+    for (const m of state.res?.validation?.messages || []) {
+      const key = ruleKey(m.code, m.text);
+      if (m.severity === "error" && !isRejectCode(key) && !out.has(key)) out.set(key, { code: key, label: shortText(m.text), files: null });
+    }
+    return [...out.values()].sort((x, y) => (y.files || 0) - (x.files || 0) || COLL.compare(x.code, y.code));
+  }
+
+  function renderReject() {
+    renderRejectHead();
+    const q = $("#rj-search").value.trim().toLowerCase();
+    const kind = (e) => (e.except ? 2 : e.code.includes("*") ? 0 : 1);   // Muster, Codes, Ausnahmen
+    const rows = reject.entries
+      .map((e) => ({ e, mean: rejectMeaning(e) }))
+      .filter(({ e, mean }) => !q || `${e.code} ${e.note} ${mean}`.toLowerCase().includes(q))
+      .sort((x, y) => kind(x.e) - kind(y.e) || COLL.compare(x.e.code, y.e.code));
+    el.rejectBody.innerHTML = rows.length ? rows.map(({ e, mean }) => `<tr data-code="${esc(e.code)}">
+        <td><span class="br-code">${esc(e.code)}</span>${e.code.includes("*") ? `<span class="rj-tag">Muster</span>` : ""}${e.except
+          ? `<span class="rj-tag ex" title="Dieser Code gilt trotz eines passenden Musters als tolerierbar">Ausnahme</span>` : ""}</td>
+        <td class="rj-mean">${esc(mean)}</td>
+        <td><input class="rj-note" value="${esc(e.note)}" title="${esc(e.note)}" maxlength="500" placeholder="Begründung…" aria-label="Begründung zu ${esc(e.code)}"></td>
+        <td class="r"><button class="btn small rj-del" title="Eintrag von der Liste nehmen">Entfernen</button></td></tr>`).join("")
+      : `<tr><td colspan="4" class="b-wait">${reject.entries.length ? "Kein Eintrag passt zur Suche."
+        : "Die Liste ist leer: Kein Fehler führt zu „nicht konform“, alle Fehler gelten als tolerierbar."}</td></tr>`;
+
+    const tol = toleratedNow();
+    $("#rj-tol-card").hidden = !tol.length;
+    $("#rj-tol tbody").innerHTML = tol.map((t) => `<tr>
+        <td><span class="br-code">${esc(t.code)}</span></td>
+        <td class="rj-mean" title="${esc(t.label)}">${esc(t.label)}</td>
+        <td class="r">${t.files == null ? "–" : fmtInt(t.files)}</td>
+        <td class="r"><button class="btn small" data-rj-toggle="${esc(t.code)}">Als Zurückweisungsgrund aufnehmen</button></td></tr>`).join("");
+  }
+
+  async function rejectImport(file) {
+    try {
+      const entries = rejectParse(await file.text());
+      rejectSet(entries, true);
+      rejectChanged();   // speichert und stuft alles neu ein
+    } catch (e) {
+      reject.error = `${file.name}: ${e.message}.`;
+    }
+    renderRejectHead();
+  }
+
+  function rejectReset() {
+    rejectSet(rejectDefaults(), false);
+    rejectSave(true);
+    rejectApplied();
   }
 
   /* ---------------------- Zeile öffnen (#/liste/<Nr.>) ---------------------- */
@@ -1519,7 +1873,7 @@
   function renderBatchDoc(b, it) {
     const failed = it.status === "failed";
     const cls = failed ? "err" : it.cls === "none" ? "warn" : it.cls;
-    const icon = { ok: "✓", err: "✕", warn: "!" }[cls] || "?";
+    const icon = { ok: "✓", err: "✕", tol: "≈", warn: "!" }[cls] || "?";
     const counts = failed || it.cls === "none" ? "" : ` · ${it.errors} Fehler · ${it.warnings} Warnungen · ${it.infos} Hinweise`;
     el.bdStatus.className = "status " + cls;
     el.bdStatus.innerHTML = `
@@ -1549,8 +1903,8 @@
     } else {
       el.bdCount.textContent = it.msgs.length;
       el.bdCount.className = "pill " + (it.errors ? "" : "ok");
-      el.bdMsgs.innerHTML = it.msgs.length ? valGroupsHtml(it.msgs.map(unpackMsg), "all", false)
-        : `<div class="val-empty">${it.cls === "ok" ? "✓ Keine Regelverstöße gefunden." : "Keine Prüfmeldungen."}</div>`;
+      redrawMsgs(el.bdMsgs, it.msgs.length ? valGroupsHtml(it.msgs.map(unpackMsg), "all", false)
+        : `<div class="val-empty">${it.cls === "ok" ? "✓ Keine Regelverstöße gefunden." : "Keine Prüfmeldungen."}</div>`);
     }
   }
 
@@ -1582,11 +1936,12 @@
     ["Fällig am", (it) => csvText(plainDate(it.dueDate))],
     ["PDF-Auffälligkeiten", (it) => it.pdfIssues ?? ""],
     ["Fehlerregeln", (it) => csvText((it.codes || []).filter((c) => c.severity === "error").map((c) => c.code).join(", "))],
+    ["Zurückweisungsgründe", (it) => csvText(rejectCodesOf(it).join(", "))],
     ["Warnungsregeln", (it) => csvText((it.codes || []).filter((c) => c.severity === "warning").map((c) => c.code).join(", "))],
     ["Doppelt mit Nr.", (it) => csvText(dupList(it, (d) => d.nr, ", "))],
     ["Meldung", (it) => csvText(it.message)],
   ];
-  const MSG_COLS = ["Nr.", "Datei", "Schweregrad", "Code", "Meldung", "Pfad", "Zeile"];
+  const MSG_COLS = ["Nr.", "Datei", "Schweregrad", "Code", "Zurückweisungsgrund", "Meldung", "Pfad", "Zeile"];
 
   const BOM = "﻿";
   // Liste der angezeigten Zeilen in der angezeigten Reihenfolge
@@ -1599,7 +1954,8 @@
     const out = [BOM + MSG_COLS.join(";") + "\r\n"];
     for (const it of items) {
       for (const m of it.msgs || []) {
-        out.push([it.nr, csvText(it.path), SEV_LABEL[m.s], csvText(m.c), csvText(m.t), csvText(m.p), m.l ?? ""].join(";") + "\r\n");
+        const rej = m.s === "error" ? (isRejectCode(ruleKey(m.c, m.t)) ? "ja" : "nein") : "";
+        out.push([it.nr, csvText(it.path), SEV_LABEL[m.s], csvText(m.c), rej, csvText(m.t), csvText(m.p), m.l ?? ""].join(";") + "\r\n");
       }
     }
     return out;
@@ -1620,7 +1976,9 @@
     const used = new Set();
     items.forEach((it) => it.codes?.forEach((c) => used.add(c.code)));
     const rules = [...used].map((code) => { const r = b.rules.get(code); return { code, severity: r?.severity, label: r?.label }; });
-    const head = { format: LIST_FORMAT, version: 1, run: b.run, exported: new Date().toISOString(), skipped: b.skipped, rules };
+    // rejectList: Stand der Liste beim Export (nur zur Nachvollziehbarkeit; beim Import gilt die aktuelle Liste)
+    const head = { format: LIST_FORMAT, version: 1, run: b.run, exported: new Date().toISOString(), skipped: b.skipped, rules,
+      rejectList: reject.entries.map((e) => e.code) };
     return jsonParts(head, items.map((it) => {
       const o = {};
       for (const k of LIST_FIELDS) if (it[k] !== undefined && it[k] !== null && it[k] !== "") o[k] = it[k];
@@ -1836,6 +2194,7 @@
       };
       for (const k of ["number", "issueDate", "dueDate", "currency", "seller", "sellerVat", "buyer", "profile", "scenario", "format"]) it[k] = str(x[k]);
       it.due = numOrNull(x.due) ?? undefined;
+      classifyItem(it);   // nach der aktuellen Liste der Zurückweisungsgründe, nicht nach der beim Export
       return it;
     }).sort((a, b) => a.nr - b.nr);
     items.forEach((it, idx) => { it.idx = idx; });
@@ -1946,9 +2305,10 @@
   el.validation.addEventListener("click", (e) => {
     const b = e.target.closest(".val-goto");
     if (b) { gotoLine(b.dataset.line); return; }
+    if (rejectClick(e)) return;
     toggleValItem(e);
   });
-  el.bdMsgs.addEventListener("click", toggleValItem);
+  el.bdMsgs.addEventListener("click", (e) => { if (!rejectClick(e)) toggleValItem(e); });
   $$(".btn-report-dl").forEach((b) => b.addEventListener("click", downloadReport));
 
   // Importierte Zeile: zurück zur Liste, Datei auswählen und vollständig öffnen
@@ -2076,6 +2436,11 @@
   $("#batch-rules tbody").addEventListener("click", (e) => {
     const tr = e.target.closest("tr[data-rule]");
     const b = state.batch;
+    const toggle = e.target.closest("[data-rj-toggle]");
+    if (toggle) {   // Zurückweisungsgrund umschalten, ohne die Tabelle zu filtern
+      rejectToggle(toggle.dataset.rjToggle);
+      return;
+    }
     if (!tr || !b) return;
     b.view.rule = b.view.rule === tr.dataset.rule ? null : tr.dataset.rule;
     viewChanged(b);
@@ -2098,7 +2463,57 @@
     renderValidation(state.res.validation);
   }));
 
+  // Zurückweisungsgründe: Editor öffnen, Einträge hinzufügen, ändern, entfernen, sichern
+  $("#btn-reject").addEventListener("click", openReject);
+  $("#rj-back").addEventListener("click", closeReject);
+  $("#rj-add").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const code = $("#rj-code"), note = $("#rj-note");
+    if (!rejectAdd(code.value, note.value, $("#rj-kind").value === "except" && !code.value.includes("*"))) { code.focus(); return; }
+    code.value = "";
+    note.value = "";
+    code.focus();
+  });
+  $("#rj-search").addEventListener("input", renderReject);
+  el.rejectBody.addEventListener("click", (e) => {
+    const tr = e.target.closest("tr[data-code]");
+    if (tr && e.target.closest(".rj-del")) rejectRemove(tr.dataset.code);
+  });
+  // Begründung geändert: speichern, ohne die Tabelle neu zu zeichnen (sonst verliert das Feld den Fokus)
+  el.rejectBody.addEventListener("change", (e) => {
+    const tr = e.target.closest("tr[data-code]");
+    const entry = tr && reject.exact.get(tr.dataset.code.toLowerCase()) || reject.entries.find((x) => x.code === tr?.dataset.code);
+    if (!entry || !e.target.matches(".rj-note")) return;
+    entry.note = e.target.value.replace(/\s+/g, " ").trim();
+    reject.custom = true;
+    rejectSave(false);
+    rejectApplied(true);
+  });
+  $("#rj-tol").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-rj-toggle]");
+    if (btn) rejectToggle(btn.dataset.rjToggle);
+  });
+  $("#rj-export").addEventListener("click", () => saveBlob(new Blob([rejectJson()], { type: "application/json" }), "zurueckweisungsgruende.json"));
+  $("#rj-import").addEventListener("click", () => $("#rj-file").click());
+  $("#rj-file").addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (f) rejectImport(f);
+  });
+  // Zurücksetzen erst beim zweiten Klick (innerhalb von 5 s), ohne Dialogfenster
+  let resetArmed = 0;
+  $("#rj-reset").addEventListener("click", (e) => {
+    const btn = e.currentTarget;
+    const disarm = () => { clearTimeout(resetArmed); resetArmed = 0; btn.textContent = "Auf Standard zurücksetzen"; btn.classList.remove("danger"); };
+    if (resetArmed) { disarm(); rejectReset(); return; }
+    btn.textContent = "Wirklich zurücksetzen? Nochmal klicken";
+    btn.classList.add("danger");
+    resetArmed = setTimeout(disarm, 5000);
+  });
+
   window.addEventListener("hashchange", route);
   loadSamples();
+  el.rejectCount.textContent = reject.entries.length;
+  rejectLoad();
   route();
 })();
