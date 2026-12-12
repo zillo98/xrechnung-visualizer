@@ -29,19 +29,24 @@
       <div class="dz-icon">📄</div>
       <h2>Rechnungen hierher ziehen</h2>
       <p>XML-Dateien (<strong>XRechnung</strong>, CII oder UBL) und <strong>ZUGFeRD-/Factur-X-PDFs</strong> werden geprüft und visualisiert.
-        Mehrere Dateien oder ganze Ordner werden nacheinander geprüft und als Liste angezeigt.</p>
+        Reine PDFs ohne Rechnungsdaten werden angezeigt und als „keine E-Rechnung“ gekennzeichnet.
+        Mehrere Dateien oder ganze Ordner (samt Unterordnern) werden nacheinander geprüft und als Liste angezeigt.</p>
       <div class="dz-actions">
         <button id="btn-browse" class="btn primary">Dateien auswählen…</button>
         <button id="btn-folder" class="btn">Ordner auswählen…</button>
+        <button id="btn-import" class="btn" title="Liste und Meldungen aus einem früheren JSON-Export der Stapelprüfung laden">Ergebnis importieren…</button>
         <span id="sample-list" class="sample-list"></span>
       </div>
       <input type="file" id="file-input" accept=".xml,.pdf,text/xml,application/xml,application/pdf" multiple hidden>
       <input type="file" id="folder-input" webkitdirectory hidden>
+      <input type="file" id="import-input" accept=".json,application/json" multiple hidden>
+      <input type="file" id="attach-input" webkitdirectory hidden>
+      <div id="dz-batch" class="dz-batch" hidden></div>
     </div>
     <div id="dz-error" class="dz-error" hidden></div>
   </section>
 
-  <!-- Stapelprüfung (mehrere Dateien) -->
+  <!-- Stapelprüfung (mehrere Dateien): eigene Ansicht unter #/liste -->
   <section id="batch" hidden>
     <div class="batch-head">
       <div>
@@ -49,12 +54,27 @@
         <div id="batch-summary" class="batch-summary"></div>
       </div>
       <div class="batch-actions">
-        <button id="btn-batch-csv" class="btn small" title="Angezeigte Zeilen als CSV-Datei (Excel) speichern, in der aktuellen Sortierung">CSV exportieren ↓</button>
-        <button id="btn-batch-zip" class="btn small" title="Prüfberichte der angezeigten Zeilen als ZIP speichern (mit Übersicht als CSV)">Prüfberichte als ZIP ↓</button>
+        <details class="menu" id="batch-export">
+          <summary class="btn small">Exportieren ▾</summary>
+          <div class="menu-list">
+            <div class="menu-sec">Für Excel</div>
+            <button data-export="list-csv">Liste als CSV</button>
+            <button data-export="msgs-csv">Meldungen je Dokument als CSV</button>
+            <div class="menu-sec">Zum späteren Import</div>
+            <button data-export="list-json">Liste als JSON</button>
+            <button data-export="msgs-json">Meldungen je Dokument als JSON</button>
+            <div class="menu-sec">Alles</div>
+            <button data-export="zip">Prüfberichte + Listen als ZIP</button>
+            <p class="menu-note">Exportiert werden die angezeigten Zeilen (alle Seiten). Liste und Meldungen sind über die Spalte „Nr.“ verknüpft.</p>
+          </div>
+        </details>
+        <button id="btn-batch-import" class="btn small" title="Liste und/oder Meldungen aus einem früheren JSON-Export laden">Importieren…</button>
+        <button id="btn-batch-attach" class="btn small" title="Ordner mit den Rechnungen wählen, damit sich die importierten Zeilen mit allen Details öffnen lassen" hidden>Dateien zuordnen…</button>
         <button id="btn-batch-new" class="btn small">Neue Prüfung</button>
       </div>
     </div>
     <div id="batch-error" class="dz-error" hidden></div>
+    <div id="batch-info" class="batch-info" hidden></div>
 
     <!-- Häufigste Regelverstöße im Stapel -->
     <div class="card" id="batch-rules-card" hidden>
@@ -81,22 +101,67 @@
           <button class="btn small" data-bf="ok">konform</button>
           <button class="btn small" data-bf="err">nicht konform</button>
           <button class="btn small" data-bf="warn">nicht geprüft</button>
+          <button class="btn small" data-bf="none" title="PDF ohne eingebettete Rechnungsdaten">keine E-Rechnung</button>
           <button class="btn small" data-bf="fail">nicht lesbar</button>
           <button class="btn small" data-bf="dup" title="Gleiche Rechnungsnummer vom gleichen Verkäufer (USt-IdNr. oder Name)">doppelt</button>
         </div>
         <span id="batch-rule-chip" class="batch-rule-chip" hidden></span>
-        <input type="search" id="batch-search" class="batch-search" placeholder="Suche: Datei, Rechnungsnr., Verkäufer…">
+        <button id="batch-clear" class="btn small" hidden>Filter zurücksetzen</button>
+        <input type="search" id="batch-search" class="batch-search" placeholder="Suche: Datei, Rechnungsnr., Verkäufer, Käufer…">
       </div>
-      <p class="batch-note">Klick auf eine Zeile öffnet die Rechnung mit allen Details, Klick auf eine Spaltenüberschrift sortiert. Die Dateien bleiben nur im Browser und auf diesem Rechner.</p>
+      <p class="batch-note">Klick auf eine Zeile öffnet die Rechnung, Klick auf eine Spaltenüberschrift sortiert. Die Felder unter den Überschriften filtern die Spalten.
+        Die Dateien bleiben nur im Browser und auf diesem Rechner.</p>
+      <div class="b-pager" id="batch-pager-top"></div>
       <div class="tbl-wrap">
         <table class="tbl batch-tbl" id="batch-table">
           <thead><tr>
+            <th class="r" data-sort="nr" title="Laufende Nummer: verknüpft Liste und Meldungen in den Exporten">Nr.</th>
             <th data-sort="path">Datei</th><th data-sort="verdict">Ergebnis</th><th class="r" data-sort="counts" title="Fehler / Warnungen / Hinweise">F / W / H</th>
             <th data-sort="number">Rechnungsnr.</th><th data-sort="issueDate">Datum</th><th data-sort="seller">Verkäufer</th><th data-sort="profile">Profil</th>
             <th class="r" data-sort="due">Zu zahlen</th><th data-sort="dueDate">Fällig</th>
+          </tr>
+          <tr class="b-filter" id="batch-colfilter">
+            <td><input data-cf="nr" placeholder="z. B. 5-20" title="Nummer oder Bereich, z. B. 120 oder 100-200"></td>
+            <td><input data-cf="path" placeholder="enthält…"></td>
+            <td><select data-cf="result">
+              <option value="all">alle</option><option value="ok">konform</option><option value="err">nicht konform</option>
+              <option value="warn">nicht geprüft</option><option value="none">keine E-Rechnung</option>
+              <option value="fail">nicht lesbar</option><option value="dup">doppelt</option></select></td>
+            <td><select data-cf="counts">
+              <option value="">alle</option><option value="e">mit Fehlern</option><option value="w">mit Warnungen</option>
+              <option value="i">mit Hinweisen</option><option value="0">ohne Meldungen</option></select></td>
+            <td><input data-cf="number" placeholder="enthält…"></td>
+            <td class="b-range"><input type="date" data-cf="issueFrom" title="Rechnungsdatum ab"><input type="date" data-cf="issueTo" title="Rechnungsdatum bis"></td>
+            <td><input data-cf="seller" placeholder="Name oder USt-IdNr." title="Name oder USt-IdNr. des Verkäufers enthält…"></td>
+            <td><select data-cf="profile"><option value="">alle</option></select></td>
+            <td class="b-range"><input type="number" step="any" data-cf="dueMin" placeholder="ab" title="Zu zahlen ab"><input type="number" step="any" data-cf="dueMax" placeholder="bis" title="Zu zahlen bis"></td>
+            <td class="b-range"><input type="date" data-cf="dueFrom" title="Fällig ab"><input type="date" data-cf="dueTo" title="Fällig bis"></td>
           </tr></thead>
           <tbody></tbody>
         </table>
+      </div>
+      <div class="b-pager" id="batch-pager-bottom"></div>
+    </div>
+  </section>
+
+  <!-- Importierte Zeile ohne Datei: Eckdaten und Meldungen aus dem Import (#/liste/<Nr.>) -->
+  <section id="batch-doc" hidden>
+    <div id="bd-status" class="status"></div>
+    <div class="layout">
+      <aside class="side">
+        <div class="card">
+          <h3>Aus dem Import</h3>
+          <table class="kv" id="bd-kv"></table>
+          <p class="batch-note">Die Rechnung selbst ist nach einem Import nicht vorhanden. Mit der Datei lassen sich alle Details anzeigen.</p>
+          <button class="btn small" id="bd-pick">Datei auswählen und öffnen…</button>
+          <input type="file" id="bd-file" accept=".xml,.pdf,text/xml,application/xml,application/pdf" hidden>
+        </div>
+      </aside>
+      <div class="main-col">
+        <div class="card">
+          <h3>Prüfmeldungen <span class="pill" id="bd-count"></span></h3>
+          <div id="bd-msgs" class="validation"></div>
+        </div>
       </div>
     </div>
   </section>
@@ -106,7 +171,34 @@
     <div id="status-banner" class="status"></div>
     <div id="profile-note" class="profile-note" hidden></div>
 
-    <div class="layout">
+    <!-- Reines PDF ohne Rechnungsdaten: nur Hinweis, Eckdaten und das PDF selbst -->
+    <div id="plain-pdf" class="layout" hidden>
+      <aside class="side">
+        <div class="card plain-note">
+          <h3>Keine elektronische Rechnung</h3>
+          <p>Diese Datei ist ein <strong>reines PDF</strong>. Sie enthält keine strukturierten Rechnungsdaten
+            nach EN 16931 – weder als XRechnung noch eingebettet als ZUGFeRD/Factur-X. Im Sinne von § 14 UStG
+            ist sie damit <strong>keine E-Rechnung</strong>, sondern eine „sonstige Rechnung“.</p>
+          <p>Eine Regelprüfung oder Auswertung der Rechnungsinhalte ist nicht möglich; angezeigt wird nur das PDF.</p>
+          <p>Bei Umsätzen zwischen inländischen Unternehmen ist seit 1. 1. 2025 die E-Rechnung der Regelfall.
+            PDF-Rechnungen sind nur noch in der Übergangszeit nach § 27 Abs. 38 UStG (längstens bis Ende 2027)
+            und mit Zustimmung des Empfängers zulässig. Öffentliche Auftraggeber verlangen in der Regel E-Rechnungen.</p>
+          <p>Tipp: beim Rechnungssteller eine XRechnung oder ein ZUGFeRD-PDF anfordern.</p>
+        </div>
+        <div class="card">
+          <h3>PDF-Dokument</h3>
+          <table class="kv" id="plain-kv"></table>
+        </div>
+      </aside>
+      <div class="main-col">
+        <div class="card plain-view">
+          <h3>Vorschau</h3>
+          <iframe id="plain-frame" title="PDF-Vorschau"></iframe>
+        </div>
+      </div>
+    </div>
+
+    <div class="layout" id="result-layout">
       <aside class="side">
         <!-- Diagramm -->
         <div class="card">

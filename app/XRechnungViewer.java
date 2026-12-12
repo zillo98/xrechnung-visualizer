@@ -58,7 +58,10 @@ public class XRechnungViewer {
      * abgebrochen werden kann und nicht den HTTP-Thread blockiert. Begrenzt, damit
      * steckengebliebene Pruefungen nicht beliebig viel CPU binden.
      */
-    static final java.util.concurrent.ExecutorService VALIDATION_POOL = Executors.newFixedThreadPool(4, r -> {
+    static final int CORES = Runtime.getRuntime().availableProcessors();
+    /** Gleichzeitige Pruefungen: nach Kernzahl, damit die Stapelpruefung den Rechner auslastet. */
+    static final int VALIDATION_THREADS = Math.max(4, CORES);
+    static final java.util.concurrent.ExecutorService VALIDATION_POOL = Executors.newFixedThreadPool(VALIDATION_THREADS, r -> {
         Thread t = new Thread(r, "validation");
         t.setDaemon(true);
         return t;
@@ -110,7 +113,8 @@ public class XRechnungViewer {
         xHtml = c.compile(new StreamSource(xslDir.resolve("xrechnung-html.xsl").toFile()));
 
         HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", PORT), 0);
-        srv.setExecutor(Executors.newFixedThreadPool(6));
+        // HTTP-Threads: einer je Pruefung plus Reserve fuer Seiten und Anhaenge
+        srv.setExecutor(Executors.newFixedThreadPool(VALIDATION_THREADS + 4));
         srv.createContext("/", XRechnungViewer::handle);
         srv.start();
         System.out.println("XRechnung Viewer laeuft: http://127.0.0.1:" + PORT);
@@ -165,12 +169,17 @@ public class XRechnungViewer {
             sendJson(ex, 403, err("Upload nur über die Oberfläche des XRechnung Viewers erlaubt."));
             return;
         }
-        byte[] raw = ex.getRequestBody().readNBytes(20 * 1024 * 1024);
+        int max = 20 * 1024 * 1024;
+        byte[] raw = ex.getRequestBody().readNBytes(max + 1);
+        // nicht stillschweigend abschneiden: ein gekuerztes ZUGFeRD-PDF sahe sonst wie ein PDF ohne XML aus
+        if (raw.length > max) { sendJson(ex, 413, err("Datei größer als 20 MB")); return; }
         String name = q(ex, "name");
         if (name == null || name.isBlank()) name = "rechnung.xml";
+        // mode=batch: nur was die Stapelliste braucht (ohne Darstellung, Quelltext, Anhaenge)
+        boolean lite = "batch".equals(q(ex, "mode"));
         long t0 = System.currentTimeMillis();
         try {
-            Map<String, Object> res = process(raw, name);
+            Map<String, Object> res = process(raw, name, lite);
             res.put("ms", System.currentTimeMillis() - t0);
             sendJson(ex, 200, res);
         } catch (IllegalArgumentException e) {
@@ -187,19 +196,25 @@ public class XRechnungViewer {
 
     /* ----------------------------- Pipeline ----------------------------- */
 
-    static final String NO_INVOICE_IN_PDF = "Das PDF enthält keine eingebettete Rechnungs-XML (kein ZUGFeRD-/Factur-X-Dokument).";
-
-    static Map<String, Object> process(byte[] original, String name) throws Exception {
-        if (!isPdf(original)) return analyzeXml(original, name, original.length, null);
+    static Map<String, Object> process(byte[] original, String name, boolean lite) throws Exception {
+        if (!isPdf(original)) return analyzeXml(original, name, original.length, null, lite);
         // PDF einmal laden: fuer die eingebettete XML und fuer die Container-Pruefung
         PDDocument pdf;
-        try { pdf = Loader.loadPDF(original); } catch (IOException e) { throw new IllegalArgumentException(NO_INVOICE_IN_PDF); }
+        try { pdf = Loader.loadPDF(original); }
+        catch (org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException e) {
+            throw new IllegalArgumentException("Das PDF ist mit einem Kennwort geschützt und kann nicht geöffnet werden.");
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Das PDF konnte nicht gelesen werden (beschädigt oder kein gültiges PDF).");
+        }
         try (pdf) {
             Embedded att;
             // beschaedigter Namensbaum oder Anhang-Stream: wie "keine XML" behandeln, nicht als 500
             try { att = findInvoiceAttachment(pdf); } catch (Exception e) { att = null; }
-            if (att == null) throw new IllegalArgumentException(NO_INVOICE_IN_PDF);
-            Map<String, Object> out = analyzeXml(att.data(), name, original.length, att.name());
+            // Reines PDF ohne Rechnungs-XML: anzeigen, aber als "keine E-Rechnung" kennzeichnen.
+            // (Ein PDF mit einer .xml, die keine Rechnung ist, laeuft bewusst weiter in die
+            // Formatpruefung und meldet "Unbekanntes Format" – das deutet auf ein kaputtes ZUGFeRD hin.)
+            if (att == null) return plainPdf(pdf, name, original.length, lite);
+            Map<String, Object> out = analyzeXml(att.data(), name, original.length, att.name(), lite);
             @SuppressWarnings("unchecked")
             Map<String, Object> hdr = (Map<String, Object>) ((Map<String, Object>) out.get("model")).get("header");
             out.put("pdfCheck", pdfChecks(pdf, att, (String) hdr.get("specId")));
@@ -207,7 +222,64 @@ public class XRechnungViewer {
         }
     }
 
-    static Map<String, Object> analyzeXml(byte[] raw, String name, int sizeBytes, String embeddedName) throws Exception {
+    /**
+     * Ergebnis fuer ein PDF ohne eingebettete Rechnungs-XML: keine Pruefung moeglich, nur
+     * Eckdaten des Dokuments. Die Oberflaeche zeigt das PDF selbst (aus der lokalen Datei) an.
+     */
+    static Map<String, Object> plainPdf(PDDocument pdf, String name, int sizeBytes, boolean lite) {
+        Map<String, Object> info = new LinkedHashMap<>();
+        try { info.put("pages", pdf.getNumberOfPages()); } catch (Exception ignored) {}
+        info.put("version", String.valueOf(pdf.getVersion()));
+        try {
+            var di = pdf.getDocumentInformation();
+            putIfText(info, "title", di.getTitle());
+            putIfText(info, "author", di.getAuthor());
+            putIfText(info, "creator", di.getCreator());
+            putIfText(info, "producer", di.getProducer());
+            if (di.getCreationDate() != null) info.put("created", di.getCreationDate().toInstant().toString());
+        } catch (Exception ignored) {}
+        try {
+            PDMetadata md = pdf.getDocumentCatalog().getMetadata();
+            Document xmp = md == null ? null : parseXml(md.toByteArray());
+            String part = xmp == null ? null : xmpProp(xmp, NS_PDFAID, "part");
+            String conf = xmp == null ? null : xmpProp(xmp, NS_PDFAID, "conformance");
+            if (part != null) info.put("pdfa", "PDF/A-" + part + (conf == null ? "" : conf.toLowerCase(Locale.ROOT)));
+        } catch (Exception ignored) {}
+        try {
+            List<String> files = new ArrayList<>(embeddedFiles(pdf).keySet());
+            files.removeIf(Objects::isNull);
+            if (!files.isEmpty()) info.put("embeddedFiles", files);
+        } catch (Exception ignored) {}
+        // Textebene auf den ersten Seiten: ohne Text ist das PDF vermutlich ein Scan
+        // (in der Stapelpruefung nicht noetig, die Textextraktion ist vergleichsweise teuer)
+        if (!lite) try {
+            var ts = new org.apache.pdfbox.text.PDFTextStripper();
+            ts.setStartPage(1);
+            ts.setEndPage(Math.min(3, pdf.getNumberOfPages()));
+            info.put("hasText", !ts.getText(pdf).isBlank());
+        } catch (Exception | StackOverflowError ignored) {}
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("kind", "pdf");
+        out.put("eInvoice", false);
+        out.put("format", "PDF (ohne Rechnungsdaten)");
+        out.put("container", "PDF");
+        out.put("fileName", name);
+        out.put("sizeBytes", sizeBytes);
+        out.put("pdfInfo", info);
+        return out;
+    }
+
+    static void putIfText(Map<String, Object> m, String k, String v) {
+        if (v != null && !v.isBlank()) m.put(k, v.trim());
+    }
+
+    /**
+     * lite (Stapelpruefung): ohne offizielle HTML-Darstellung, Quelltext und Anhang-Zwischenspeicher,
+     * das Modell nur mit den Angaben fuer die Liste. Pruefung, Meldungen und Pruefbericht bleiben.
+     */
+    static Map<String, Object> analyzeXml(byte[] raw, String name, int sizeBytes, String embeddedName, boolean lite) throws Exception {
         String container = embeddedName == null ? "XML" : "PDF (ZUGFeRD/Factur-X)";
         Document src = parseXml(raw);
         Element root = src.getDocumentElement();
@@ -233,9 +305,12 @@ public class XRechnungViewer {
         Element invoice = sem.getDocumentElement();
 
         // Stufe 2: semantisches Modell -> offizielles HTML (KoSIT-XSLT)
-        Map<QName, XdmValue> htmlParams = new HashMap<>();
-        htmlParams.put(new QName("lang"), new XdmAtomicValue("de"));
-        String officialHtml = transformToString(xHtml, new DOMSource(sem), htmlParams);
+        String officialHtml = null;
+        if (!lite) {
+            Map<QName, XdmValue> htmlParams = new HashMap<>();
+            htmlParams.put(new QName("lang"), new XdmAtomicValue("de"));
+            officialHtml = transformToString(xHtml, new DOMSource(sem), htmlParams);
+        }
 
         // Validierung gegen offizielle XRechnung-Pruefkonfiguration
         Map<String, Object> validation = validate(raw, name);
@@ -248,16 +323,37 @@ public class XRechnungViewer {
         if (embeddedName != null) out.put("embeddedName", embeddedName);
         out.put("fileName", name);
         out.put("sizeBytes", sizeBytes);
-        out.put("sourceXml", new String(raw, StandardCharsets.UTF_8));
+        if (!lite) out.put("sourceXml", new String(raw, StandardCharsets.UTF_8));
         out.put("validation", validation);
-        out.put("officialHtml", officialHtml);
+        if (!lite) out.put("officialHtml", officialHtml);
 
         List<Att> atts = new ArrayList<>();
         Map<String, Object> modelMap = model(invoice, atts, src);
+        if (lite) {
+            validation.remove("steps");
+            out.put("model", listModel(modelMap));
+            return out;
+        }
         String analysisId = UUID.randomUUID().toString();
         if (!atts.isEmpty()) ATT_CACHE.put(analysisId, atts);
         out.put("analysisId", analysisId);
         out.put("model", modelMap);
+        return out;
+    }
+
+    /** Auszug aus dem Modell fuer die Stapelliste: Kopf, Summen und die Namen/USt-IdNr. der Parteien. */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> listModel(Map<String, Object> m) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("header", m.get("header"));
+        out.put("totals", m.get("totals"));
+        for (String role : List.of("seller", "buyer")) {
+            if (!(m.get(role) instanceof Map<?, ?> p)) continue;
+            Map<String, Object> q = new LinkedHashMap<>();
+            q.put("name", p.get("name"));
+            q.put("vatId", p.get("vatId"));
+            out.put(role, q);
+        }
         return out;
     }
 
@@ -1313,7 +1409,7 @@ public class XRechnungViewer {
                     byte[] xml = bytes;
                     if (pdf) {
                         Embedded att = extractPdfAttachment(bytes);
-                        if (att == null) { m.put("format", "PDF (ohne XML)"); m.put("title", fn); out.add(m); return; }
+                        if (att == null) { m.put("format", "PDF ohne XML"); m.put("title", fn.replaceAll("(?i)\\.pdf$", "")); out.add(m); return; }
                         xml = att.data();
                         m.put("container", "PDF");
                     } else {

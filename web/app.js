@@ -19,11 +19,15 @@
     xmlView: $("#xml-view"), xmlMeta: $("#xml-meta"),
     profileNote: $("#profile-note"), pdfCard: $("#pdf-card"), pdfChecks: $("#pdf-checks"), pdfCount: $("#pdf-count"),
     folderInput: $("#folder-input"), btnFolder: $("#btn-folder"),
+    plainPdf: $("#plain-pdf"), plainKv: $("#plain-kv"), plainFrame: $("#plain-frame"), resultLayout: $("#result-layout"),
     batch: $("#batch"), batchSummary: $("#batch-summary"), batchTable: $("#batch-table tbody"), batchError: $("#batch-error"),
+    batchInfo: $("#batch-info"), colFilter: $("#batch-colfilter"), pagers: $$(".b-pager"),
+    batchDoc: $("#batch-doc"), bdStatus: $("#bd-status"), bdKv: $("#bd-kv"), bdMsgs: $("#bd-msgs"), bdCount: $("#bd-count"),
+    dzBatch: $("#dz-batch"), importInput: $("#import-input"), attachInput: $("#attach-input"), btnImport: $("#btn-import"),
   };
 
-  // batch: laufende/letzte Stapelprüfung (null = Einzelansicht ohne Liste)
-  let state = { raw: "", name: "", res: null, filter: "all", batch: null };
+  // batch: laufende/letzte Stapelprüfung (null = keine Liste); item: geöffnete Zeile der Liste
+  let state = { raw: "", name: "", res: null, filter: "all", batch: null, item: null, loadToken: 0 };
 
   // Rechnungsart (BT-3), Codeliste UNTDID 1001. Die ersten acht sind die in XRechnung
   // zulässigen Codes (BR-DE-17), die übrigen kommen in EN-16931-/ZUGFeRD-Rechnungen vor.
@@ -178,9 +182,14 @@
   }
 
   function showError(msg) {
-    el.result.hidden = true;
-    // In der Stapelprüfung (Öffnen einer Zeile) in der Liste melden, sonst unter der Dropzone
-    if (state.batch) { showBatch(); el.batchError.hidden = false; el.batchError.textContent = msg; return; }
+    // Beim Öffnen einer Zeile der Liste dort melden, sonst unter der Dropzone
+    if (state.batch && location.hash.startsWith("#/liste")) {
+      if (location.hash !== "#/liste") history.replaceState(null, "", "#/liste");
+      showBatch();
+      batchMessage(msg, true);
+      return;
+    }
+    showStart();
     el.dzError.hidden = false;
     el.dzError.textContent = msg;
   }
@@ -194,8 +203,10 @@
     await analyzeBlob(new Blob([text], { type: "application/xml" }), name);
   }
 
-  async function analyzeBlob(body, name) {
+  // item: Zeile der Stapelliste, die geöffnet wird (sonst Einzelprüfung von der Startseite)
+  async function analyzeBlob(body, name, item = null) {
     state.name = name;
+    const token = ++state.loadToken;
     setBusy(true);
     try {
       const r = await fetch("/api/analyze?name=" + encodeURIComponent(name), {
@@ -203,18 +214,22 @@
         method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Requested-With": "XRechnungViewer" }, body,
       });
       const res = await r.json();
+      // inzwischen weiter navigiert (z. B. Zurück während der Prüfung): Ergebnis verwerfen
+      if (token !== state.loadToken || (item && location.hash !== "#/liste/" + item.nr)) return;
       if (!res.ok) throw new Error(res.error || "Unbekannter Fehler");
       state.res = res;
       state.raw = res.sourceXml || "";
-      render(res);
-      el.result.hidden = false;
-      el.dropzone.hidden = true;
-      el.batch.hidden = true;
+      state.item = item;
+      if (!item) discardBatch();   // neue Einzelprüfung ersetzt eine vorhandene Liste
+      if (res.kind === "pdf") renderPlainPdf(res, body);
+      else render(res);
+      if (item) showView("result");
+      else go("#/rechnung");
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) {
-      showError(e.message);
+      if (token === state.loadToken) showError(e.message);
     } finally {
-      setBusy(false);
+      if (token === state.loadToken) setBusy(false);
     }
   }
 
@@ -222,12 +237,64 @@
     el.btnBrowse.disabled = on;
     el.btnBrowse.textContent = on ? "Prüfe…" : "Dateien auswählen…";
     el.btnFolder.disabled = on;
+    el.btnImport.disabled = on;
     if (on) { el.dzError.hidden = true; el.batchError.hidden = true; }
   }
 
   /* ------------------------------ Render ------------------------------- */
 
+  // Reines PDF ohne Rechnungsdaten: Hinweis, Eckdaten und das PDF aus der lokalen Datei.
+  // Der Typ wird fest auf PDF gesetzt, damit eine umbenannte HTML-Datei nie als Seite im
+  // Ursprung der App läuft. Kein sandbox-Attribut am iframe: damit blockiert Chrome den PDF-Viewer.
+  function renderPlainPdf(res, body) {
+    setPlainMode(true);
+    el.status.className = "status warn";
+    el.status.innerHTML = `
+      <div class="status-icon">!</div>
+      <div>
+        <div class="status-title">Keine elektronische Rechnung</div>
+        <div class="status-sub">PDF ohne eingebettete Rechnungsdaten (kein ZUGFeRD/Factur-X) · nicht geprüft</div>
+      </div>
+      <div class="status-file">${esc(res.fileName)}
+        ${state.item ? `<button class="btn small" id="btn-back">← Zur Liste</button>` : ""}
+        <button class="btn small" id="btn-new">Neue Datei</button></div>`;
+    $("#btn-new").addEventListener("click", () => go(""));
+    $("#btn-back")?.addEventListener("click", backToList);
+
+    const i = res.pdfInfo || {};
+    const rows = [
+      ["Seiten", i.pages],
+      ["PDF-Version", i.version],
+      ["PDF/A", i.pdfa || "nein"],
+      ["Titel", i.title],
+      ["Autor", i.author],
+      ["Erstellt mit", [i.creator, i.producer].filter(Boolean).join(" · ")],
+      ["Erstellt am", i.created ? new Date(i.created).toLocaleString("de-DE") : ""],
+      ["Textebene", i.hasText == null ? "" : i.hasText ? "vorhanden" : "keine – vermutlich gescannt"],
+      ["Eingebettete Dateien", (i.embeddedFiles || []).join(", ")],
+      ["Dateigröße", `${(res.sizeBytes / 1024).toFixed(1)} KB`],
+    ].filter(([, v]) => v != null && v !== "");
+    el.plainKv.innerHTML = rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("");
+
+    if (state.pdfUrl) URL.revokeObjectURL(state.pdfUrl);
+    state.pdfUrl = URL.createObjectURL(new Blob([body], { type: "application/pdf" }));
+    el.plainFrame.src = state.pdfUrl;
+  }
+
+  // Zwischen Rechnungsansicht und PDF-Ansicht umschalten
+  function setPlainMode(on) {
+    el.plainPdf.hidden = !on;
+    el.resultLayout.hidden = on;
+    el.profileNote.hidden = true;   // render() blendet ihn bei Bedarf wieder ein
+    if (!on && state.pdfUrl) {
+      el.plainFrame.removeAttribute("src");
+      URL.revokeObjectURL(state.pdfUrl);
+      state.pdfUrl = null;
+    }
+  }
+
   function render(res) {
+    setPlainMode(false);
     const m = res.model, v = res.validation;
     renderStatus(m, v, res);
     renderKpis(m);
@@ -359,10 +426,10 @@
         <div class="status-sub">${scen} · ${counts}</div>
       </div>
       <div class="status-file">${esc(res.fileName)}
-        ${state.batch ? `<button class="btn small" id="btn-back">← Zur Liste</button>` : ""}
+        ${state.item ? `<button class="btn small" id="btn-back">← Zur Liste</button>` : ""}
         <button class="btn small" id="btn-new">Neue Datei</button></div>`;
-    $("#btn-new").addEventListener("click", resetToStart);
-    $("#btn-back")?.addEventListener("click", showBatch);
+    $("#btn-new").addEventListener("click", () => go(""));
+    $("#btn-back")?.addEventListener("click", backToList);
   }
 
   function renderKpis(m) {
@@ -628,15 +695,20 @@
         : "Keine Regelprüfung durchgeführt – für dieses Profil gibt es kein Prüfszenario (siehe Hinweis oben)."}</div>`;
       return;
     }
+    el.validation.innerHTML = valGroupsHtml(msgs, state.filter, true);
+  }
+
+  // Meldungen nach Schweregrad gruppiert; withGoto: Sprung in den XML-Quelltext anbieten
+  function valGroupsHtml(msgs, filter, withGoto) {
     const groups = [
       ["error", "Fehler", "Das Dokument ist zurückzuweisen (EN 16931 / XRechnung-Regelwerk)."],
       ["warning", "Warnungen", "Empfehlungen – das Dokument bleibt formal gültig."],
       ["information", "Hinweise", "Zusätzliche Informationen zur Rechnung."],
     ];
-    el.validation.innerHTML = groups.map(([sev, title, desc]) => {
+    return groups.map(([sev, title, desc]) => {
       const list = msgs.filter((m) => m.severity === sev);
       if (!list.length) return "";
-      const shown = state.filter === "all" || state.filter === sev;
+      const shown = filter === "all" || filter === sev;
       if (!shown) return "";
       return `<div class="val-group sev-${sev}">
         <div class="val-group-head">${esc(title)}<span class="vg-count">${list.length} · ${esc(desc)}</span></div>
@@ -649,19 +721,22 @@
           <div class="val-detail">
             <div>${esc(m.text || "")}</div>
             ${m.path ? `<div class="val-path">Pfad: <code>${esc(m.path)}</code></div>` : ""}
-            ${m.line ? `<button class="btn small val-goto" data-line="${esc(m.line)}">Zur Stelle im XML (Zeile ${esc(m.line)}${m.column ? `, Spalte ${esc(m.column)}` : ""}) →</button>` : ""}
+            ${m.line && withGoto ? `<button class="btn small val-goto" data-line="${esc(m.line)}">Zur Stelle im XML (Zeile ${esc(m.line)}${m.column ? `, Spalte ${esc(m.column)}` : ""}) →</button>` : ""}
             ${ruleInfo(m)}
           </div>
         </div>`).join("")}
       </div>`;
     }).join("") || `<div class="val-empty">Keine Einträge für diesen Filter.</div>`;
+  }
 
-    $$(".val-item", el.validation).forEach((item) => {
-      item.querySelector(".val-item-head").addEventListener("click", () => {
-        item.dataset.open = item.dataset.open === "1" ? "0" : "1";
-        item.classList.toggle("open");
-      });
-    });
+  // Meldung auf-/zuklappen (Klick auf die Kopfzeile)
+  function toggleValItem(e) {
+    const head = e.target.closest(".val-item-head");
+    if (!head) return false;
+    const item = head.parentElement;
+    item.dataset.open = item.dataset.open === "1" ? "0" : "1";
+    item.classList.toggle("open");
+    return true;
   }
 
   // Ergänzende deutsche Erklärung (rule-explanations.js); die Originalmeldung bleibt unverändert.
@@ -716,32 +791,96 @@
     return out;
   }
 
+  /* ----------------------------- Ansichten ------------------------------ */
+
+  // Adressen: "" Start, #/rechnung Einzelprüfung, #/liste Stapelliste, #/liste/<Nr.> Zeile der Liste.
+  // So funktionieren Zurück/Vor des Browsers, und die Liste ist eine eigene Seite.
+  function showView(name) {
+    el.dropzone.hidden = name !== "start";
+    el.batch.hidden = name !== "batch";
+    el.batchDoc.hidden = name !== "doc";
+    el.result.hidden = name !== "result";
+  }
+
+  function go(hash) {
+    if (location.hash === hash) { route(); return; }
+    if (hash) { location.hash = hash; return; }   // hashchange ruft route() auf
+    history.pushState(null, "", location.pathname + location.search);
+    route();
+  }
+
+  function route() {
+    const h = location.hash, b = state.batch;
+    const m = /^#\/liste\/(\d+)$/.exec(h);
+    if (m && b) { openItem(b, Number(m[1])); return; }
+    if (h === "#/liste" && b) { showBatch(); return; }
+    if (h === "#/rechnung" && state.res && !state.item) { showView("result"); return; }
+    // unbekannte Adresse oder Zustand verloren (z. B. nach dem Neuladen): Startseite
+    if (h) history.replaceState(null, "", location.pathname + location.search);
+    showStart();
+  }
+
+  function showStart() {
+    showView("start");
+    const b = state.batch;
+    el.dzBatch.hidden = !b;
+    if (b) {
+      el.dzBatch.innerHTML = `Stapelprüfung mit ${fmtInt(b.items.length)} Dateien ${b.running ? "läuft noch" : "vorhanden"}.
+        <button class="btn small" data-go="#/liste">Zur Liste</button>
+        <span>Neue Dateien oder ein Import ersetzen sie.</span>`;
+    }
+  }
+
+  function backToList() {
+    // kam die Zeile aus der Liste, ist der vorige Verlaufseintrag die Liste. Manche Browser
+    // überspringen den Schritt (Verlaufseinträge ohne Nutzeraktion); dann direkt zur Liste.
+    if (!state.backIsList) { go("#/liste"); return; }
+    const from = location.hash;
+    history.back();
+    setTimeout(() => { if (location.hash === from) go("#/liste"); }, 300);
+  }
+
   /* --------------------------- Stapelprüfung ---------------------------- */
 
   const SUPPORTED = /\.(xml|pdf)$/i;
+  // Versteckte und Systemdateien (z. B. ._rechnung.pdf und __MACOSX von macOS, .git) überspringen
+  const SYSTEM_PATH = /(^|\/)(\.|__MACOSX\/)/;
   const MAX_BYTES = 20 * 1024 * 1024;   // Grenze des Servers je Upload
-  const BATCH_WORKERS = 2;               // parallele Prüfungen (Server-Pool: 4)
+  // Gleichzeitige Anfragen. Browser öffnen höchstens 6 Verbindungen je Server; weitere Anfragen
+  // warten im Browser, so ist keine Verbindung leer, während eine Antwort verarbeitet wird.
+  // Der Server prüft mit so vielen Threads, wie der Rechner Kerne hat.
+  const BATCH_WORKERS = 12;
+  const PAGE_SIZES = [50, 100, 250, 500];
+  const COLL = new Intl.Collator("de", { numeric: true, sensitivity: "base" });
+  const SEV_LABEL = { error: "Fehler", warning: "Warnung", information: "Hinweis" };
+  const CLS_SET = new Set(["ok", "err", "warn", "none"]);
+  const fmtInt = (n) => Number(n || 0).toLocaleString("de-DE");
 
-  function resetToStart() {
+  function discardBatch() {
     if (state.batch) state.batch.cancelled = true;
     state.batch = null;
-    el.result.hidden = true;
-    el.batch.hidden = true;
-    el.dropzone.hidden = false;
-    el.dzError.hidden = true;
+    state.item = null;
+  }
+
+  function resetToStart() {
+    discardBatch();
+    state.res = null;
+    go("");
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  // Dateien (auch aus Ordnern) entgegennehmen: eine Datei -> Einzelansicht, mehrere -> Liste
+  // Dateien (auch aus Ordnern) entgegennehmen: eine Datei -> Einzelansicht, mehrere -> Liste,
+  // nur JSON-Dateien -> Import eines früheren Exports
   function handleFiles(files) {
     if (!files.length) return;
-    if (files.length === 1) { analyzeFile(files[0].file || files[0]); return; }
     const list = files.map((f) => (f.file ? f : { file: f, path: f.webkitRelativePath || f.name }));
-    const usable = list.filter((f) => SUPPORTED.test(f.file.name));
+    if (list.every((f) => /\.json$/i.test(f.file.name))) { runImport(list.map((f) => f.file)); return; }
+    if (list.length === 1) { analyzeFile(list[0].file); return; }
+    const usable = list.filter((f) => SUPPORTED.test(f.file.name) && !SYSTEM_PATH.test(f.path));
     const skipped = list.length - usable.length;
     if (!usable.length) { showError("Keine XML- oder PDF-Dateien gefunden."); return; }
     if (usable.length === 1) { analyzeFile(usable[0].file); return; }
-    usable.sort((a, b) => a.path.localeCompare(b.path, "de", { numeric: true }));
+    usable.sort((a, b) => COLL.compare(a.path, b.path));
     startBatch(usable, skipped);
   }
 
@@ -768,148 +907,271 @@
     return out;
   }
 
-  async function startBatch(files, skipped) {
-    const batch = {
-      items: files.map((f, idx) => ({ ...f, idx, status: "pending" })), skipped, cancelled: false, running: true,
-      view: { filter: "all", rule: null, query: "", sort: null },   // sort: { key, dir: 1 | -1 }
-      order: null,           // Indizes in sortierter Reihenfolge (null = Dateireihenfolge)
-      byNumber: new Map(),   // Rechnungsnummer -> geprüfte Einträge (Duplikaterkennung)
+  /* Eine Liste: items in Dateireihenfolge, nr = laufende Nummer (fest, verknüpft die Exporte),
+     idx = Position in items. Zähler, Duplikate und Regelstatistik werden je fertiger Datei
+     fortgeschrieben, nie durch erneutes Durchzählen aller Einträge. */
+  function newBatch(items, extra) {
+    return Object.assign({
+      items, byNr: new Map(items.map((it) => [it.nr, it])),
+      run: new Date().toISOString(), skipped: 0, imported: false,
+      cancelled: false, running: false, startedAt: performance.now(), tookMs: null,
+      view: { filter: "all", rule: null, query: "", sort: null, cols: {}, page: 0, pageSize: 100 },
+      filterFn: null, order: null, visible: null, dirty: true, rowMap: new Map(), scrollY: 0,
+      counts: { done: 0, ok: 0, err: 0, warn: 0, none: 0, fail: 0, dup: 0 },
+      dupGroups: new Map(),  // Nummer + USt-IdNr. bzw. Name des Verkäufers -> Gruppe gleicher Rechnungen
       rules: new Map(),      // Regel -> { code, severity, label, files, count, sellers }
-      rulesAll: false, dirty: false,
-    };
-    state.batch = batch;
-    resetBatchControls();
+      profiles: new Set(), strings: new Map(), rulesAll: false,
+    }, extra);
+  }
+
+  function installBatch(b) {
+    discardBatch();
+    state.batch = b;
+    state.res = null;
+    resetBatchControls(b);
     el.dzError.hidden = true;
-    el.dropzone.hidden = true;
-    el.result.hidden = true;
-    el.batch.hidden = false;
-    renderBatch();
+    go("#/liste");
+  }
+
+  async function startBatch(files, skipped) {
+    const items = files.map((f, idx) => ({ file: f.file, path: f.path, idx, nr: idx + 1, status: "pending" }));
+    const b = newBatch(items, { skipped, running: true });
+    installBatch(b);
     let next = 0;
     const worker = async () => {
-      while (!batch.cancelled && next < batch.items.length) {
-        const it = batch.items[next++];
+      while (!b.cancelled && next < b.items.length) {
+        const it = b.items[next++];
         it.status = "running";
-        renderBatchRow(it);
-        await checkBatchItem(batch, it);
-        if (batch.cancelled) return;
-        batchChanged(batch, it);
+        updateRow(b, it);
+        await checkBatchItem(b, it);
+        if (b.cancelled) return;
+        itemDone(b, it);
       }
     };
     await Promise.all(Array.from({ length: BATCH_WORKERS }, worker));
-    batch.running = false;
-    if (state.batch !== batch) return;
+    b.running = false;
+    b.tookMs = performance.now() - b.startedAt;
+    if (state.batch !== b) return;
     // Erst am Ende neu sortieren, damit die Zeilen während der Prüfung nicht unter dem Mauszeiger springen
-    if (batch.view.sort) sortBatch(batch);
-    renderBatch();
+    if (b.view.sort) sortBatch(b);
+    b.dirty = true;
+    if (!el.batch.hidden) renderBatch(b);
   }
 
-  // Eine Datei prüfen; aufbewahrt werden nur die Zusammenfassung, die Regelcodes und der Prüfbericht
-  // (komprimiert, für den ZIP-Download), nicht XML und Darstellung. So füllen auch große Ordner den
-  // Browser-Speicher nicht. Für die Details wird beim Öffnen neu geprüft.
-  async function checkBatchItem(batch, it) {
+  // Eine Datei prüfen (Server-Modus "batch": ohne Darstellung und Quelltext). Aufbewahrt werden
+  // die Zusammenfassung, die Meldungen (Texte nur einmal je Stapel) und der Prüfbericht
+  // (komprimiert, für den ZIP-Download). Für die Details wird beim Öffnen neu geprüft.
+  async function checkBatchItem(b, it) {
     if (it.file.size > MAX_BYTES) { it.status = "failed"; it.message = "Datei größer als 20 MB"; return; }
     try {
-      const r = await fetch("/api/analyze?name=" + encodeURIComponent(it.file.name), {
+      const r = await fetch("/api/analyze?mode=batch&name=" + encodeURIComponent(it.file.name), {
         method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Requested-With": "XRechnungViewer" },
         body: it.file,
       });
       const res = await r.json();
       if (!res.ok) throw new Error(res.error || "Unbekannter Fehler");
+      if (res.kind === "pdf") {
+        Object.assign(it, { status: "done", cls: "none", verdict: "keine E-Rechnung", format: res.format,
+          message: "PDF ohne eingebettete Rechnungsdaten – keine E-Rechnung, nicht geprüft", codes: [], msgs: [] });
+        return;
+      }
       const m = res.model || {}, v = res.validation || {}, h = m.header || {}, t = m.totals || {};
       const vd = verdict(m, v);
+      const msgs = v.messages || [];
       Object.assign(it, {
         status: "done", cls: vd.cls, verdict: vd.short,
         errors: v.summary?.error || 0, warnings: v.summary?.warning || 0, infos: v.summary?.information || 0,
         message: v.error ? v.error.split("\n")[0] : "",
         number: h.number, issueDate: h.issueDate, dueDate: h.dueDate, currency: h.currency,
-        seller: m.seller?.name, buyer: m.buyer?.name, profile: h.profileName, scenario: v.scenario,
-        sellerVat: normVat(m.seller?.vatId), sellerKey: normName(m.seller?.name),
+        seller: m.seller?.name, sellerVat: m.seller?.vatId, buyer: m.buyer?.name,
+        profile: h.profileName, scenario: v.scenario,
         due: t.due ?? t.grandTotal, format: res.format,
         pdfIssues: (res.pdfCheck?.checks || []).filter((c) => c.status !== "ok").length,
-        codes: collectCodes(batch, v.messages || []),
+        codes: collectCodes(b, msgs),
+        msgs: packMsgs(b, msgs),
       });
-      if (v.reportHtml) it.report = await packReport(v.reportHtml);
+      if (v.reportHtml) it.report = await packBytes(new TextEncoder().encode("<!DOCTYPE html>\n" + v.reportHtml));
     } catch (e) {
       it.status = "failed";
       it.message = e.message.split("\n")[0];
     }
   }
 
-  // Ein Eintrag ist fertig: Duplikate und Regelstatistik nachführen, Anzeige aktualisieren
-  function batchChanged(b, it) {
-    if (it.status === "done") { registerDuplicates(b, it); registerRules(b, it); }
-    if (isFiltered(b.view)) b.dirty = true;   // Zeile kann in den Filter hinein- oder herausfallen
-    else { renderBatchRow(it); (it.dups || []).forEach(renderBatchRow); }
-    renderBatchSummary();
-    scheduleBatchRender();
+  // Meldungen kompakt: gleiche Codes und Texte teilen sich einen String (20.000 Dateien)
+  function intern(b, s) {
+    const x = b.strings.get(s);
+    if (x !== undefined) return x;
+    b.strings.set(s, s);
+    return s;
+  }
+  function packMsg(b, m) {
+    const o = { s: SEV_LABEL[m.severity] ? m.severity : "information", c: intern(b, String(m.code ?? "")), t: intern(b, String(m.text ?? "")) };
+    if (m.path) o.p = String(m.path);
+    if (Number.isFinite(Number(m.line)) && m.line) o.l = Number(m.line);
+    if (Number.isFinite(Number(m.column)) && m.column) o.k = Number(m.column);
+    return o;
+  }
+  const packMsgs = (b, msgs) => msgs.map((m) => packMsg(b, m));
+  const unpackMsg = (m) => ({ severity: m.s, code: m.c, text: m.t, path: m.p, line: m.l, column: m.k });
+
+  // Eine Datei ist fertig: Zähler, Duplikate und Regelstatistik nachführen, Anzeige aktualisieren
+  function itemDone(b, it) {
+    countItem(b, it);
+    if (it.status === "done") { registerDuplicates(b, it); registerRules(b, it); noteProfile(b, it); }
+    if (b.filterFn) b.dirty = true;   // Zeile kann in den Filter hinein- oder herausfallen
+    else updateRow(b, it);
+    scheduleRender();
   }
 
-  // Tabelle (bei aktivem Filter) und Regelstatistik höchstens alle 300 ms neu zeichnen
-  let batchTimer = 0;
-  function scheduleBatchRender() {
-    if (batchTimer) return;
-    batchTimer = setTimeout(() => {
-      batchTimer = 0;
+  function countItem(b, it) {
+    const c = b.counts;
+    c.done++;
+    if (it.status === "failed") c.fail++;
+    else if (CLS_SET.has(it.cls)) c[it.cls]++;
+  }
+
+  function noteProfile(b, it) {
+    if (it.profile && !b.profiles.has(it.profile)) { b.profiles.add(it.profile); b.profilesChanged = true; }
+  }
+
+  // Anzeige höchstens alle 300 ms nachziehen (Zusammenfassung, gefilterte Tabelle, Regelstatistik)
+  let renderTimer = 0;
+  function scheduleRender() {
+    if (renderTimer) return;
+    renderTimer = setTimeout(() => {
+      renderTimer = 0;
       const b = state.batch;
       if (!b || el.batch.hidden) return;
-      if (b.dirty) renderBatchTable();
-      renderBatchRules();
+      if (b.dirty) renderTable(b);
+      renderSummary(b);
+      renderRules(b);
+      if (b.profilesChanged) renderProfileOptions(b);
     }, 300);
   }
 
   function showBatch() {
-    el.result.hidden = true;
-    el.dropzone.hidden = true;
-    el.batch.hidden = false;
-    renderBatch();
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    const b = state.batch;
+    state.item = null;
+    showView("batch");
+    el.batchError.hidden = true;
+    b.dirty = true;
+    renderBatch(b);
+    window.scrollTo({ top: b.scrollY || 0, behavior: "instant" });
   }
 
-  function resetBatchControls() {
-    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === "all"));
-    $("#batch-search").value = "";
+  function renderBatch(b) {
+    renderTable(b);
+    renderSummary(b);
+    renderRules(b);
+    renderProfileOptions(b);
+    $("#btn-batch-attach").hidden = !b.items.some((it) => !it.file);
+  }
+
+  function batchMessage(msg, isError) {
+    el.batchError.hidden = !isError;
+    el.batchInfo.hidden = isError;
+    (isError ? el.batchError : el.batchInfo).textContent = msg;
+  }
+
+  // Bedienelemente an die Ansicht einer (neuen oder importierten) Liste anpassen
+  function resetBatchControls(b) {
+    const v = b.view;
+    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === v.filter));
+    $("#batch-search").value = v.query;
+    $$("[data-cf]", el.colFilter).forEach((x) => { x.value = x.dataset.cf === "result" ? v.filter : ""; x.classList.remove("on"); });
     $("#batch-rules-warn").checked = false;
     el.batchError.hidden = true;
+    el.batchInfo.hidden = true;
+    renderProfileOptions(b);
   }
 
-  function renderBatch() {
-    renderBatchTable();
-    renderBatchSummary();
-    renderBatchRules();
+  /* Filter, Sortierung und Seiten. state.batch.items wird nie umgeordnet (die Prüf-Worker laufen über
+     den Index); die Ansicht arbeitet mit einer eigenen Reihenfolge (order) und der gefilterten
+     Liste (visible), die nur bei Bedarf (dirty) neu berechnet wird. Im DOM steht nur eine Seite. */
+
+  const lc = (s) => (s == null ? "" : String(s).toLowerCase());
+  const numOrNull = (v) => { const n = Number(v); return v == null || v === "" || !Number.isFinite(n) ? null : n; };
+  // Datum als JJJJ-MM-TT (auch aus CII-Format 102: JJJJMMTT), sonst null
+  function normDate(v) {
+    const s = String(v ?? "").trim();
+    if (/^\d{8}$/.test(s)) return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+    return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : null;
+  }
+  // "120" oder "100-200" (auch "-50", "100-")
+  function parseRange(s) {
+    const m = /^\s*(\d*)\s*(?:-\s*(\d*))?\s*$/.exec(s || "");
+    if (!m || (!m[1] && !m[2])) return null;
+    const a = m[1] ? Number(m[1]) : 1;
+    const b = m[2] !== undefined ? (m[2] ? Number(m[2]) : Infinity) : a;
+    return [a, b];
   }
 
-  /* Filter und Sortierung. state.batch.items wird nie umgeordnet (die Prüf-Worker laufen über den
-     Index); die Ansicht arbeitet mit einer eigenen Reihenfolge und data-i = ursprünglicher Index. */
-
-  function isFiltered(v) { return v.filter !== "all" || !!v.rule || !!v.query; }
-
-  function matchesView(it, v) {
-    if (v.filter === "fail") { if (it.status !== "failed") return false; }
-    else if (v.filter === "dup") { if (!it.dups?.length) return false; }
-    else if (v.filter !== "all" && (it.status !== "done" || it.cls !== v.filter)) return false;
-    if (v.rule && !it.codes?.some((c) => c.code === v.rule)) return false;
-    if (v.query) {
-      const hay = [it.path, it.number, it.seller, it.buyer].filter(Boolean).join(" ").toLowerCase();
-      if (!hay.includes(v.query)) return false;
+  function compileFilter(v) {
+    const c = v.cols, tests = [];
+    const f = v.filter;
+    if (f === "fail") tests.push((it) => it.status === "failed");
+    else if (f === "dup") tests.push(isDup);
+    else if (f !== "all") tests.push((it) => it.status === "done" && it.cls === f);
+    if (v.rule) tests.push((it) => !!it.codes?.some((x) => x.code === v.rule));
+    if (v.query) tests.push((it) => lc([it.path, it.number, it.seller, it.sellerVat, it.buyer].filter(Boolean).join(" ")).includes(v.query));
+    const nr = parseRange(c.nr);
+    if (nr) tests.push((it) => it.nr >= nr[0] && it.nr <= nr[1]);
+    if (c.path) tests.push((it) => lc(it.path).includes(c.path));
+    if (c.number) tests.push((it) => lc(it.number).includes(c.number));
+    if (c.seller) {
+      const q = c.seller.replace(/\s+/g, "");
+      tests.push((it) => lc(it.seller).includes(c.seller) || lc(it.sellerVat).replace(/\s+/g, "").includes(q));
     }
-    return true;
+    if (c.profile) tests.push((it) => it.profile === c.profile);
+    const isDone = (it) => it.status === "done" && it.cls !== "none";
+    if (c.counts === "e") tests.push((it) => isDone(it) && it.errors > 0);
+    else if (c.counts === "w") tests.push((it) => isDone(it) && it.warnings > 0);
+    else if (c.counts === "i") tests.push((it) => isDone(it) && it.infos > 0);
+    else if (c.counts === "0") tests.push((it) => isDone(it) && !it.errors && !it.warnings && !it.infos);
+    const dateRange = (key, from, to) => {
+      if (!from && !to) return;
+      tests.push((it) => { const d = normDate(it[key]); return !!d && (!from || d >= from) && (!to || d <= to); });
+    };
+    dateRange("issueDate", c.issueFrom, c.issueTo);
+    dateRange("dueDate", c.dueFrom, c.dueTo);
+    if (c.dueMin != null || c.dueMax != null) {
+      tests.push((it) => { const n = numOrNull(it.due); return n != null && (c.dueMin == null || n >= c.dueMin) && (c.dueMax == null || n <= c.dueMax); });
+    }
+    return tests.length ? (it) => tests.every((t) => t(it)) : null;
   }
 
-  function visibleItems(b) {
-    const list = b.order ? b.order.map((i) => b.items[i]) : b.items;
-    return list.filter((it) => matchesView(it, b.view));
+  // Ansicht geändert (Filter, Suche, Regel): neu filtern, zurück auf Seite 1
+  function viewChanged(b) {
+    b.filterFn = compileFilter(b.view);
+    b.view.page = 0;
+    b.dirty = true;
+    renderTable(b);
+    renderSummary(b);
+    renderRules(b);
   }
 
-  const VERDICT_RANK = { err: 0, warn: 1, ok: 2 };
-  const isoDate = (d) => (/^\d{4}-\d{2}-\d{2}/.test(d || "") ? d : null);   // ungültige Daten ans Ende
+  function computeVisible(b) {
+    const src = b.order ? b.order.map((i) => b.items[i]) : b.items;
+    b.visible = b.filterFn ? src.filter(b.filterFn) : src;
+    b.dirty = false;
+  }
+
+  // Für Exporte: alle angezeigten Zeilen (alle Seiten), die schon geprüft sind
+  function exportItems(b) {
+    if (b.dirty || !b.visible) computeVisible(b);
+    return b.visible.filter((it) => it.status === "done" || it.status === "failed");
+  }
+
+  const VERDICT_RANK = { err: 0, none: 1, warn: 2, ok: 3 };
   const SORT_KEYS = {
+    nr: (it) => it.nr,
     path: (it) => it.path,
     verdict: (it) => (it.status === "failed" ? -1 : VERDICT_RANK[it.cls]),
-    counts: (it) => (it.status === "done" ? [it.errors, it.warnings, it.infos] : null),
-    number: (it) => it.number, issueDate: (it) => isoDate(it.issueDate),
+    counts: (it) => (it.status === "done" && it.cls !== "none" ? [it.errors, it.warnings, it.infos] : null),
+    number: (it) => it.number, issueDate: (it) => normDate(it.issueDate),
     seller: (it) => it.seller, profile: (it) => it.profile,
-    due: (it) => { const n = Number(it.due); return it.due == null || it.due === "" || !Number.isFinite(n) ? null : n; },
-    dueDate: (it) => isoDate(it.dueDate),
+    due: (it) => numOrNull(it.due),
+    dueDate: (it) => normDate(it.dueDate),
   };
 
   function cmpVal(a, b) {
@@ -918,13 +1180,14 @@
       return 0;
     }
     if (typeof a === "number" && typeof b === "number") return a - b;
-    return String(a).localeCompare(String(b), "de", { numeric: true, sensitivity: "base" });
+    return COLL.compare(String(a), String(b));
   }
 
   // Noch nicht geprüfte Dateien und leere Werte stehen in beiden Richtungen am Ende
   function sortBatch(b) {
     const s = b.view.sort;
-    if (!s) { b.order = null; return; }
+    b.dirty = true;
+    if (!s || s.key === "nr" && s.dir === 1) { b.order = null; return; }
     const pending = (it) => (it.status === "done" || it.status === "failed" ? 0 : 1);
     b.order = b.items
       .map((it) => {
@@ -938,72 +1201,152 @@
       .map((x) => x.it.idx);
   }
 
-  function renderBatchTable() {
-    const b = state.batch;
-    if (!b) return;
-    b.dirty = false;
-    const list = visibleItems(b);
-    el.batchTable.innerHTML = list.length
-      ? list.map((it) => `<tr data-i="${it.idx}"></tr>`).join("")
-      : `<tr><td colspan="9" class="b-wait">Keine Dateien für diesen Filter.</td></tr>`;
-    list.forEach(renderBatchRow);
+  function renderTable(b) {
+    if (b.dirty || !b.visible) computeVisible(b);
+    const v = b.view, list = b.visible;
+    const pages = Math.max(1, Math.ceil(list.length / v.pageSize));
+    if (v.page >= pages) v.page = pages - 1;
+    const rows = list.slice(v.page * v.pageSize, (v.page + 1) * v.pageSize);
+    el.batchTable.innerHTML = rows.length
+      ? rows.map((it) => `<tr data-nr="${it.nr}" class="${rowClass(it)}">${rowCells(it)}</tr>`).join("")
+      : `<tr><td colspan="10" class="b-wait">Keine Dateien für diesen Filter.</td></tr>`;
+    b.rowMap = new Map();
+    for (const tr of el.batchTable.children) if (tr.dataset.nr) b.rowMap.set(Number(tr.dataset.nr), tr);
     $$("#batch-table th[data-sort]").forEach((th) => {
-      const on = b.view.sort?.key === th.dataset.sort;
-      th.classList.toggle("sort-asc", on && b.view.sort.dir === 1);
-      th.classList.toggle("sort-desc", on && b.view.sort.dir === -1);
+      const on = v.sort?.key === th.dataset.sort;
+      th.classList.toggle("sort-asc", on && v.sort.dir === 1);
+      th.classList.toggle("sort-desc", on && v.sort.dir === -1);
     });
     const chip = $("#batch-rule-chip");
-    chip.hidden = !b.view.rule;
-    if (b.view.rule) {
-      chip.innerHTML = `Regel <b>${esc(b.view.rule)}</b> <button class="b-chip-x" title="Regelfilter aufheben">✕</button>`;
-    }
+    chip.hidden = !v.rule;
+    if (v.rule) chip.innerHTML = `Regel <b>${esc(v.rule)}</b> <button class="b-chip-x" title="Regelfilter aufheben">✕</button>`;
+    $("#batch-clear").hidden = !b.filterFn;
+    renderPagers(b, pages);
   }
 
-  function renderBatchRow(it) {
-    if (!state.batch) return;
-    const tr = el.batchTable.querySelector(`tr[data-i="${it.idx}"]`);
-    if (!tr) return;
+  function renderPagers(b, pages) {
+    const v = b.view, n = b.visible.length;
+    const from = n ? v.page * v.pageSize + 1 : 0, to = Math.min(n, (v.page + 1) * v.pageSize);
+    const first = v.page === 0, last = v.page >= pages - 1;
+    const html = `<span class="bp-range">${fmtInt(from)}–${fmtInt(to)} von ${fmtInt(n)}</span>
+      <button class="btn small" data-page="first" title="Erste Seite" ${first ? "disabled" : ""}>«</button>
+      <button class="btn small" data-page="prev" title="Vorige Seite" ${first ? "disabled" : ""}>‹</button>
+      <span>Seite <input type="number" class="bp-input" min="1" max="${pages}" value="${v.page + 1}"> von ${fmtInt(pages)}</span>
+      <button class="btn small" data-page="next" title="Nächste Seite" ${last ? "disabled" : ""}>›</button>
+      <button class="btn small" data-page="last" title="Letzte Seite" ${last ? "disabled" : ""}>»</button>
+      <label class="bp-size">Zeilen je Seite <select>${PAGE_SIZES.map((s) =>
+        `<option${s === v.pageSize ? " selected" : ""}>${s}</option>`).join("")}</select></label>`;
+    el.pagers.forEach((p) => { p.innerHTML = html; });
+  }
+
+  function gotoPage(b, page, scroll) {
+    const pages = Math.max(1, Math.ceil(b.visible.length / b.view.pageSize));
+    b.view.page = Math.min(Math.max(0, page), pages - 1);
+    renderTable(b);
+    if (scroll) $("#batch-table").scrollIntoView({ block: "start", behavior: "instant" });
+  }
+
+  const openable = (it) => it.status === "done" || (it.status === "failed" && !it.file);
+  const rowClass = (it) => (openable(it) ? "b-row b-open" : "b-row");
+
+  function rowCells(it) {
+    const nr = `<td class="r b-nr">${it.nr}</td>`;
     const name = `<td class="b-file" title="${esc(it.path)}">${esc(it.path)}</td>`;
-    tr.className = it.status === "done" ? "b-row b-open" : "b-row";
     if (it.status === "pending" || it.status === "running") {
-      tr.innerHTML = `${name}<td colspan="8" class="b-wait">${it.status === "running" ? "wird geprüft…" : "wartet"}</td>`;
-    } else if (it.status === "failed") {
-      tr.innerHTML = `${name}<td><span class="b-verdict fail">nicht lesbar</span></td><td colspan="7" class="b-msg">${esc(it.message)}</td>`;
-    } else {
-      const counts = `${it.errors} / ${it.warnings} / ${it.infos}`;
-      const dup = it.dups?.length
-        ? `<span class="b-dup" title="${esc("Gleiche Rechnungsnummer und gleicher Verkäufer wie:\n" + it.dups.map((d) => d.path).join("\n"))}">doppelt</span>`
-        : "";
-      tr.innerHTML = `${name}
-        <td class="b-res"><span class="b-verdict ${it.cls}" title="${esc(it.scenario || it.message || "")}">${esc(it.verdict)}</span>
-          ${it.pdfIssues ? `<span class="b-pdf" title="Auffälligkeiten im PDF-Container">PDF: ${it.pdfIssues}</span>` : ""}${dup}</td>
-        <td class="r">${counts}</td>
-        <td title="${esc(it.number || "")}">${esc(it.number || "–")}</td>
-        <td title="${esc(plainDate(it.issueDate) || "")}">${fmtDate(it.issueDate) || "–"}</td>
-        <td title="${esc(it.seller || "")}">${esc(it.seller || "–")}</td><td title="${esc(it.profile || "")}">${esc(it.profile || "–")}</td>
-        <td class="r">${money(it.due, it.currency)}</td><td>${fmtDate(it.dueDate) || "–"}</td>`;
+      return `${nr}${name}<td colspan="8" class="b-wait">${it.status === "running" ? "wird geprüft…" : "wartet"}</td>`;
     }
+    if (it.status === "failed") {
+      return `${nr}${name}<td><span class="b-verdict fail">nicht lesbar</span></td><td colspan="7" class="b-msg">${esc(it.message)}</td>`;
+    }
+    const counts = it.cls === "none" ? "–" : `${it.errors} / ${it.warnings} / ${it.infos}`;
+    const dup = isDup(it)
+      ? `<span class="b-dup" title="${esc("Gleiche Rechnungsnummer und gleicher Verkäufer wie:\n" + dupList(it, (d) => `Nr. ${d.nr}: ${d.path}`, "\n"))}">doppelt</span>`
+      : "";
+    return `${nr}${name}
+      <td class="b-res"><span class="b-verdict ${it.cls}" title="${esc(it.scenario || it.message || "")}">${esc(it.verdict)}</span>
+        ${it.pdfIssues ? `<span class="b-pdf" title="Auffälligkeiten im PDF-Container">PDF: ${it.pdfIssues}</span>` : ""}${dup}</td>
+      <td class="r">${counts}</td>
+      <td title="${esc(it.number || "")}">${esc(it.number || "–")}</td>
+      <td title="${esc(plainDate(it.issueDate) || "")}">${fmtDate(it.issueDate) || "–"}</td>
+      <td title="${esc([it.seller, it.sellerVat].filter(Boolean).join("\n"))}">${esc(it.seller || "–")}</td><td title="${esc(it.profile || "")}">${esc(it.profile || "–")}</td>
+      <td class="r">${money(it.due, it.currency)}</td><td>${fmtDate(it.dueDate) || "–"}</td>`;
   }
 
-  function renderBatchSummary() {
-    const b = state.batch;
-    if (!b) return;
-    const done = b.items.filter((it) => it.status === "done" || it.status === "failed");
-    const count = (pred) => b.items.filter(pred).length;
+  // Eine Zeile nachziehen, falls sie auf der aktuellen Seite steht
+  function updateRow(b, it) {
+    const tr = b.rowMap.get(it.nr);
+    if (!tr) return;
+    tr.className = rowClass(it);
+    tr.innerHTML = rowCells(it);
+  }
+
+  function fmtDuration(ms) {
+    const s = Math.round(ms / 1000);
+    return s < 60 ? `${s} s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} min`;
+  }
+
+  function renderSummary(b) {
+    const c = b.counts;
     const parts = [
-      `${b.items.length} Dateien`,
-      `<span class="b-sum ok">${count((it) => it.cls === "ok")} konform</span>`,
-      `<span class="b-sum err">${count((it) => it.cls === "err")} nicht konform</span>`,
-      `<span class="b-sum warn">${count((it) => it.cls === "warn")} nicht geprüft</span>`,
+      `${fmtInt(b.items.length)} Dateien`,
+      `<span class="b-sum ok">${fmtInt(c.ok)} konform</span>`,
+      `<span class="b-sum err">${fmtInt(c.err)} nicht konform</span>`,
+      `<span class="b-sum warn">${fmtInt(c.warn)} nicht geprüft</span>`,
     ];
-    const failed = count((it) => it.status === "failed");
-    if (failed) parts.push(`<span class="b-sum fail">${failed} nicht lesbar</span>`);
-    const dups = count((it) => it.dups?.length);
-    if (dups) parts.push(`<span class="b-sum warn" title="Gleiche Rechnungsnummer vom gleichen Verkäufer">${dups} doppelt</span>`);
-    if (b.skipped) parts.push(`${b.skipped} übersprungen (kein XML/PDF)`);
-    if (isFiltered(b.view)) parts.push(`<b>${visibleItems(b).length} angezeigt</b> (Exporte enthalten nur diese)`);
-    const progress = b.running ? `<span class="b-progress">Prüfe ${done.length} von ${b.items.length}…</span>` : "";
-    el.batchSummary.innerHTML = parts.join(" · ") + progress;
+    if (c.none) parts.push(`<span class="b-sum none" title="PDF ohne eingebettete Rechnungsdaten">${fmtInt(c.none)} keine E-Rechnung</span>`);
+    if (c.fail) parts.push(`<span class="b-sum fail">${fmtInt(c.fail)} nicht lesbar</span>`);
+    if (c.dup) parts.push(`<span class="b-sum warn" title="Gleiche Rechnungsnummer vom gleichen Verkäufer">${fmtInt(c.dup)} doppelt</span>`);
+    if (b.skipped) parts.push(`<span title="keine XML-/PDF-Datei oder versteckte bzw. Systemdatei">${fmtInt(b.skipped)} übersprungen</span>`);
+    if (b.filterFn) parts.push(`<b>${fmtInt(b.visible.length)} angezeigt</b> (Exporte enthalten nur diese)`);
+    let tail = "";
+    if (b.running) {
+      const secs = (performance.now() - b.startedAt) / 1000;
+      const rate = secs > 1 ? ` · ${Math.round(c.done / secs)} Dateien/s` : "";
+      tail = `<span class="b-progress">Prüfe ${fmtInt(c.done)} von ${fmtInt(b.items.length)}…${rate}</span>`;
+    } else if (b.imported) {
+      tail = `<span class="b-meta" title="Kennung des Prüflaufs; Liste und Meldungen eines Laufs gehören zusammen">importiert · Prüflauf ${esc(fmtRun(b.run))}</span>`;
+    } else if (b.tookMs != null) {
+      tail = `<span class="b-meta">geprüft in ${fmtDuration(b.tookMs)}</span>`;
+    }
+    el.batchSummary.innerHTML = parts.join(" · ") + tail;
+  }
+
+  function fmtRun(run) {
+    const d = new Date(run);
+    return isNaN(d) ? String(run) : d.toLocaleString("de-DE");
+  }
+
+  function renderProfileOptions(b) {
+    b.profilesChanged = false;
+    const sel = $('[data-cf="profile"]', el.colFilter);
+    const cur = sel.value;
+    const list = [...b.profiles].sort((x, y) => COLL.compare(x, y));
+    sel.innerHTML = `<option value="">alle</option>` + list.map((p) => `<option>${esc(p)}</option>`).join("");
+    sel.value = list.includes(cur) ? cur : "";
+  }
+
+  // Spaltenfilter auslesen (Texte in Kleinbuchstaben, Beträge als Zahl, Daten als JJJJ-MM-TT)
+  function readColFilters(b) {
+    const cols = {};
+    for (const inp of $$("[data-cf]", el.colFilter)) {
+      const k = inp.dataset.cf, val = inp.value.trim();
+      inp.classList.toggle("on", !!val && val !== "all");
+      if (k === "result") { b.view.filter = val || "all"; continue; }
+      if (!val) continue;
+      if (k === "dueMin" || k === "dueMax") { const n = Number(val); if (Number.isFinite(n)) cols[k] = n; }
+      else if (k === "path" || k === "number" || k === "seller") cols[k] = val.toLowerCase();
+      else cols[k] = val;
+    }
+    b.view.cols = cols;
+    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === b.view.filter));
+  }
+
+  function clearFilters(b) {
+    Object.assign(b.view, { filter: "all", rule: null, query: "", cols: {} });
+    $("#batch-search").value = "";
+    $$("[data-cf]", el.colFilter).forEach((x) => { x.value = x.dataset.cf === "result" ? "all" : ""; x.classList.remove("on"); });
+    $$("[data-bf]").forEach((x) => x.classList.toggle("active", x.dataset.bf === "all"));
+    viewChanged(b);
   }
 
   /* Doppelte Rechnungen: gleiche Rechnungsnummer (BT-1) und gleicher Verkäufer, erkannt an der
@@ -1012,38 +1355,63 @@
   const normVat = (s) => (s ? String(s).replace(/\s+/g, "").toUpperCase() : "");
   const normName = (s) => (s ? String(s).replace(/\s+/g, " ").trim().toLowerCase() : "");
 
+  /* Gleiche Rechnungen bilden eine Gruppe (members). Je Rechnungsnummer führt der Stapel die Gruppen
+     nach USt-IdNr. und nach Name; eine neue Datei kostet damit gleich viel, egal wie groß die Gruppe
+     ist (wichtig, wenn ein Ordner viele Kopien derselben Rechnung enthält). Verbindet eine Datei zwei
+     Gruppen (gleiche USt-IdNr. wie die eine, gleicher Name wie die andere), werden sie vereinigt. */
   function registerDuplicates(b, it) {
     const num = (it.number || "").replace(/\s+/g, " ").trim();
     if (!num) return;
-    const same = b.byNumber.get(num) || [];
-    for (const o of same) {
-      const sameSeller = (it.sellerVat && it.sellerVat === o.sellerVat) || (it.sellerKey && it.sellerKey === o.sellerKey);
-      if (!sameSeller) continue;
-      (o.dups ||= []).push(it);
-      (it.dups ||= []).push(o);
+    const keys = [normVat(it.sellerVat) && "v:" + num + "\u0000" + normVat(it.sellerVat),
+      normName(it.seller) && "n:" + num + "\u0000" + normName(it.seller)].filter(Boolean);
+    if (!keys.length) return;
+    const found = [...new Set(keys.map((k) => b.dupGroups.get(k)).filter(Boolean))];
+    let g = found[0];
+    if (!g) g = { members: [], keys: new Set() };
+    for (const o of found.slice(1)) {   // zwei Gruppen vereinigen (selten)
+      b.counts.dup -= dupCount(o) + dupCount(g);
+      for (const m of o.members) { m.dupGroup = g; g.members.push(m); }
+      for (const k of o.keys) { g.keys.add(k); b.dupGroups.set(k, g); }
+      b.counts.dup += dupCount(g);
     }
-    same.push(it);
-    b.byNumber.set(num, same);
+    b.counts.dup -= dupCount(g);
+    g.members.push(it);
+    it.dupGroup = g;
+    b.counts.dup += dupCount(g);
+    for (const k of keys) { g.keys.add(k); b.dupGroups.set(k, g); }
+    if (g.members.length === 2) updateRow(b, g.members[0]);   // erste Datei wird jetzt auch "doppelt"
+  }
+
+  const dupCount = (g) => (g.members.length > 1 ? g.members.length : 0);
+  const isDup = (it) => (it.dupGroup?.members.length || 0) > 1;
+  // die anderen Dateien der Gruppe, höchstens 20 genannt
+  function dupList(it, fmt, sep) {
+    if (!isDup(it)) return "";
+    const others = it.dupGroup.members.filter((d) => d !== it);
+    return others.slice(0, 20).map(fmt).join(sep) + (others.length > 20 ? `${sep}… und ${others.length - 20} weitere` : "");
   }
 
   /* Häufigste Regelverstöße im Stapel. Schemafehler haben Codes wie cvc-complex-type.2.4.a;
      Meldungen ganz ohne Code werden nach ihrem Text gruppiert. */
+
+  const ruleKey = (code, text) => code || shortText(text).replace(/\s+/g, " ").trim().slice(0, 80) || "(ohne Code)";
 
   // Regelcodes einer Datei (je Code einmal, mit Anzahl); den Meldungstext hält nur die Statistik
   function collectCodes(b, messages) {
     const codes = new Map();
     for (const msg of messages) {
       if (msg.severity !== "error" && msg.severity !== "warning") continue;
-      const text = shortText(msg.text).replace(/\s+/g, " ").trim();
-      const key = msg.code || text.slice(0, 80) || "(ohne Code)";
+      const key = ruleKey(msg.code, msg.text);
       const c = codes.get(key);
       if (c) { c.count++; continue; }
       codes.set(key, { code: key, severity: msg.severity, count: 1 });
-      if (!b.rules.has(key)) {
-        b.rules.set(key, { code: key, severity: msg.severity, label: text, files: 0, count: 0, sellers: new Set() });
-      }
+      ensureRule(b, key, msg.severity, shortText(msg.text).replace(/\s+/g, " ").trim());
     }
     return [...codes.values()];
+  }
+
+  function ensureRule(b, code, severity, label) {
+    if (!b.rules.has(code)) b.rules.set(code, { code, severity, label: label || "", files: 0, count: 0, sellers: new Set() });
   }
 
   function registerRules(b, it) {
@@ -1054,32 +1422,88 @@
       r.count += c.count;
       r.sellers.add(it.seller || it.sellerVat || "(unbekannt)");
     }
+    b.rulesChanged = true;
   }
 
   const RULES_TOP = 5;
-  function renderBatchRules() {
-    const b = state.batch;
+  function renderRules(b) {
     const card = $("#batch-rules-card");
-    if (!b || !b.rules.size) { card.hidden = true; return; }
+    if (!b.rules.size) { card.hidden = true; return; }
     card.hidden = false;
     const withWarn = $("#batch-rules-warn").checked;
     const list = [...b.rules.values()]
       .filter((r) => r.files && (r.severity === "error" || withWarn))
-      .sort((x, y) => y.files - x.files || y.count - x.count || x.code.localeCompare(y.code, "de", { numeric: true }));
+      .sort((x, y) => y.files - x.files || y.count - x.count || COLL.compare(x.code, y.code));
     const shown = b.rulesAll ? list : list.slice(0, RULES_TOP);
     $("#batch-rules tbody").innerHTML = shown.length ? shown.map((r) => {
-      const sellers = [...r.sellers].sort((x, y) => x.localeCompare(y, "de"));
+      const sellers = [...r.sellers].sort((x, y) => COLL.compare(x, y));
       return `<tr class="br-row${b.view.rule === r.code ? " active" : ""}" data-rule="${esc(r.code)}">
         <td><span class="br-code sev-${r.severity}">${esc(r.code)}</span></td>
         <td class="br-label" title="${esc(r.label)}"><span>${esc(r.label)}</span></td>
-        <td class="r">${r.files}</td>
-        <td class="r" title="${esc(sellers.join("\n"))}">${sellers.length}</td>
-        <td class="r">${r.count}</td></tr>`;
+        <td class="r">${fmtInt(r.files)}</td>
+        <td class="r" title="${esc(sellers.slice(0, 50).join("\n") + (sellers.length > 50 ? "\n…" : ""))}">${fmtInt(sellers.length)}</td>
+        <td class="r">${fmtInt(r.count)}</td></tr>`;
     }).join("") : `<tr><td colspan="5" class="b-wait">Keine Fehler${withWarn ? " oder Warnungen" : ""} in den geprüften Dateien.</td></tr>`;
     const more = $("#batch-rules-more");
     more.hidden = list.length <= RULES_TOP;
     more.textContent = b.rulesAll ? `Nur die ${RULES_TOP} häufigsten` : `Alle ${list.length} Regeln anzeigen`;
   }
+
+  /* ---------------------- Zeile öffnen (#/liste/<Nr.>) ---------------------- */
+
+  function openItem(b, nr) {
+    const it = b.byNr.get(nr);
+    if (!it || !openable(it)) { history.replaceState(null, "", "#/liste"); showBatch(); return; }
+    if (!el.batch.hidden) b.scrollY = window.scrollY;
+    state.backIsList = !!state.navFromList;
+    state.navFromList = false;
+    if (it.file) { analyzeBlob(it.file, it.file.name, it); return; }
+    renderBatchDoc(b, it);
+    state.item = it;
+    showView("doc");
+    window.scrollTo({ top: 0 });
+  }
+
+  // Importierte Zeile ohne Datei: Eckdaten und Meldungen aus dem Import
+  function renderBatchDoc(b, it) {
+    const failed = it.status === "failed";
+    const cls = failed ? "err" : it.cls === "none" ? "warn" : it.cls;
+    const icon = { ok: "✓", err: "✕", warn: "!" }[cls] || "?";
+    const counts = failed || it.cls === "none" ? "" : ` · ${it.errors} Fehler · ${it.warnings} Warnungen · ${it.infos} Hinweise`;
+    el.bdStatus.className = "status " + cls;
+    el.bdStatus.innerHTML = `
+      <div class="status-icon">${icon}</div>
+      <div>
+        <div class="status-title">${esc(failed ? "nicht lesbar" : it.verdict)}</div>
+        <div class="status-sub">Nr. ${it.nr} · aus dem Import${esc(counts)}</div>
+      </div>
+      <div class="status-file">${esc(it.path)}
+        <button class="btn small" data-back>← Zur Liste</button></div>`;
+    const rows = [
+      ["Nr.", it.nr], ["Datei", it.path], ["Ergebnis", failed ? "nicht lesbar" : it.verdict],
+      ["Rechnungsnummer", it.number], ["Rechnungsdatum", plainDate(it.issueDate)],
+      ["Verkäufer", it.seller], ["USt-IdNr. Verkäufer", it.sellerVat], ["Käufer", it.buyer],
+      ["Format", it.format], ["Profil", it.profile], ["Prüfszenario", it.scenario],
+      ["Zu zahlen", it.due != null && it.due !== "" ? money(it.due, it.currency) : ""],
+      ["Fällig am", plainDate(it.dueDate)], ["Meldung", it.message],
+      ["Doppelt mit", dupList(it, (d) => `Nr. ${d.nr}`, ", ")],
+      ["Prüflauf", fmtRun(b.run)],
+    ].filter(([, v]) => v != null && v !== "");
+    // money() liefert bereits maskiertes HTML, alles andere wird hier maskiert
+    el.bdKv.innerHTML = rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${k === "Zu zahlen" ? v : esc(v)}</td></tr>`).join("");
+    if (!it.msgs) {
+      el.bdCount.textContent = "–";
+      el.bdMsgs.innerHTML = `<div class="val-empty">Für diese Zeile wurden keine Meldungen importiert. Die Meldungen
+        stehen in der Datei „…-meldungen.json“ desselben Prüflaufs (Importieren…).</div>`;
+    } else {
+      el.bdCount.textContent = it.msgs.length;
+      el.bdCount.className = "pill " + (it.errors ? "" : "ok");
+      el.bdMsgs.innerHTML = it.msgs.length ? valGroupsHtml(it.msgs.map(unpackMsg), "all", false)
+        : `<div class="val-empty">${it.cls === "ok" ? "✓ Keine Regelverstöße gefunden." : "Keine Prüfmeldungen."}</div>`;
+    }
+  }
+
+  /* ------------------------------ Exporte ------------------------------- */
 
   /* CSV für Excel (deutsch): Semikolon, Dezimalkomma, UTF-8 mit BOM. Textfelder, die mit
      = + - @ beginnen, bekommen ein Hochkomma vorangestellt (keine Formeln aus fremden Rechnungen). */
@@ -1089,32 +1513,80 @@
     return /[";]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   }
   function csvNum(v) {
-    const n = Number(v);
-    return v == null || v === "" || !Number.isFinite(n) ? "" : n.toFixed(2).replace(".", ",");
+    const n = numOrNull(v);
+    return n == null ? "" : n.toFixed(2).replace(".", ",");
   }
   const CSV_COLS = [
+    ["Nr.", (it) => it.nr],
     ["Datei", (it) => csvText(it.path)],
     ["Ergebnis", (it) => csvText(it.status === "failed" ? "nicht lesbar" : it.verdict)],
     ["Fehler", (it) => it.errors ?? ""], ["Warnungen", (it) => it.warnings ?? ""], ["Hinweise", (it) => it.infos ?? ""],
     ["Rechnungsnummer", (it) => csvText(it.number)],
     ["Rechnungsdatum", (it) => csvText(plainDate(it.issueDate))],
-    ["Verkäufer", (it) => csvText(it.seller)], ["Käufer", (it) => csvText(it.buyer)],
+    ["Verkäufer", (it) => csvText(it.seller)], ["USt-IdNr. Verkäufer", (it) => csvText(it.sellerVat)],
+    ["Käufer", (it) => csvText(it.buyer)],
     ["Format", (it) => csvText(it.format)], ["Profil", (it) => csvText(it.profile)],
     ["Prüfszenario", (it) => csvText(it.scenario)],
     ["Zu zahlen", (it) => csvNum(it.due)], ["Währung", (it) => csvText(it.currency)],
     ["Fällig am", (it) => csvText(plainDate(it.dueDate))],
     ["PDF-Auffälligkeiten", (it) => it.pdfIssues ?? ""],
     ["Fehlerregeln", (it) => csvText((it.codes || []).filter((c) => c.severity === "error").map((c) => c.code).join(", "))],
-    ["Doppelt mit", (it) => csvText((it.dups || []).map((d) => d.path).join(", "))],
+    ["Warnungsregeln", (it) => csvText((it.codes || []).filter((c) => c.severity === "warning").map((c) => c.code).join(", "))],
+    ["Doppelt mit Nr.", (it) => csvText(dupList(it, (d) => d.nr, ", "))],
     ["Meldung", (it) => csvText(it.message)],
   ];
+  const MSG_COLS = ["Nr.", "Datei", "Schweregrad", "Code", "Meldung", "Pfad", "Zeile"];
 
-  // CSV der angezeigten Zeilen in der angezeigten Reihenfolge
-  function batchCsv(b) {
-    const rows = [CSV_COLS.map(([h]) => h).join(";")]
-      .concat(visibleItems(b).filter((it) => it.status === "done" || it.status === "failed")
-        .map((it) => CSV_COLS.map(([, f]) => f(it)).join(";")));
-    return "﻿" + rows.join("\r\n") + "\r\n";
+  const BOM = "﻿";
+  // Liste der angezeigten Zeilen in der angezeigten Reihenfolge
+  function listCsvParts(items) {
+    return [BOM + CSV_COLS.map(([h]) => h).join(";") + "\r\n"]
+      .concat(items.map((it) => CSV_COLS.map(([, f]) => f(it)).join(";") + "\r\n"));
+  }
+  // Eine Zeile je Meldung, verknüpft über die Nr.
+  function msgsCsvParts(items) {
+    const out = [BOM + MSG_COLS.join(";") + "\r\n"];
+    for (const it of items) {
+      for (const m of it.msgs || []) {
+        out.push([it.nr, csvText(it.path), SEV_LABEL[m.s], csvText(m.c), csvText(m.t), csvText(m.p), m.l ?? ""].join(";") + "\r\n");
+      }
+    }
+    return out;
+  }
+
+  const LIST_FORMAT = "xrechnung-viewer/liste", MSGS_FORMAT = "xrechnung-viewer/meldungen";
+  const LIST_FIELDS = ["nr", "path", "status", "cls", "verdict", "errors", "warnings", "infos", "message", "number",
+    "issueDate", "dueDate", "currency", "seller", "sellerVat", "buyer", "profile", "scenario", "format", "due", "pdfIssues", "codes"];
+
+  // JSON in Teilen (je Eintrag), damit auch 20.000 Zeilen keinen riesigen String brauchen
+  function jsonParts(head, entries) {
+    const parts = [JSON.stringify(head).slice(0, -1) + ',"items":['];
+    entries.forEach((e, i) => parts.push((i ? "," : "") + JSON.stringify(e)));
+    parts.push("]}\n");
+    return parts;
+  }
+  function listJsonParts(b, items) {
+    const used = new Set();
+    items.forEach((it) => it.codes?.forEach((c) => used.add(c.code)));
+    const rules = [...used].map((code) => { const r = b.rules.get(code); return { code, severity: r?.severity, label: r?.label }; });
+    const head = { format: LIST_FORMAT, version: 1, run: b.run, exported: new Date().toISOString(), skipped: b.skipped, rules };
+    return jsonParts(head, items.map((it) => {
+      const o = {};
+      for (const k of LIST_FIELDS) if (it[k] !== undefined && it[k] !== null && it[k] !== "") o[k] = it[k];
+      return o;
+    }));
+  }
+  function msgsJsonParts(b, items) {
+    const head = { format: MSGS_FORMAT, version: 1, run: b.run, exported: new Date().toISOString() };
+    return jsonParts(head, items.filter((it) => it.msgs).map((it) => ({ nr: it.nr, path: it.path, messages: it.msgs.map(unpackMsg) })));
+  }
+
+  // Dateiname aus dem Start des Prüflaufs: Liste und Meldungen eines Laufs haben denselben Anfang
+  function exportStem(b) {
+    const d = new Date(b.run);
+    if (isNaN(d)) return `pruefung-${today()}`;
+    const p = (n) => String(n).padStart(2, "0");
+    return `pruefung-${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
   }
 
   function saveBlob(blob, name) {
@@ -1129,10 +1601,27 @@
 
   const today = () => new Date().toISOString().slice(0, 10);
 
-  function downloadBatchCsv() {
+  async function runExport(kind) {
     const b = state.batch;
     if (!b) return;
-    saveBlob(new Blob([batchCsv(b)], { type: "text/csv;charset=utf-8" }), `pruefung-${today()}.csv`);
+    el.batchError.hidden = true;
+    const items = exportItems(b);
+    if (!items.length) { batchMessage("Es gibt noch keine geprüften Zeilen zum Exportieren.", true); return; }
+    const stem = exportStem(b);
+    const withMsgs = items.filter((it) => it.msgs);
+    if ((kind === "msgs-csv" || kind === "msgs-json") && !withMsgs.length) {
+      batchMessage("Für die angezeigten Zeilen liegen keine Meldungen vor (nach einem Import nur, wenn auch die Meldungen importiert wurden).", true);
+      return;
+    }
+    try {
+      if (kind === "list-csv") saveBlob(new Blob(listCsvParts(items), { type: "text/csv;charset=utf-8" }), `${stem}-liste.csv`);
+      else if (kind === "msgs-csv") saveBlob(new Blob(msgsCsvParts(withMsgs), { type: "text/csv;charset=utf-8" }), `${stem}-meldungen.csv`);
+      else if (kind === "list-json") saveBlob(new Blob(listJsonParts(b, items), { type: "application/json" }), `${stem}-liste.json`);
+      else if (kind === "msgs-json") saveBlob(new Blob(msgsJsonParts(b, withMsgs), { type: "application/json" }), `${stem}-meldungen.json`);
+      else if (kind === "zip") await downloadZip(b, items, stem);
+    } catch (e) {
+      batchMessage(e.message, true);
+    }
   }
 
   /* Prüfberichte als ZIP (ohne Bibliothek). Die Berichte werden schon beim Prüfen mit
@@ -1153,8 +1642,7 @@
     return (c ^ 0xFFFFFFFF) >>> 0;
   }
 
-  async function packReport(html) {
-    const bytes = new TextEncoder().encode("<!DOCTYPE html>\n" + html);
+  async function packBytes(bytes) {
     const crc = crc32(bytes);
     if (typeof CompressionStream === "function") {
       try {
@@ -1209,26 +1697,157 @@
     return name;
   }
 
-  function downloadBatchZip() {
-    const b = state.batch;
-    if (!b) return;
-    el.batchError.hidden = true;
-    const items = visibleItems(b).filter((it) => it.report);
-    if (!items.length) {
-      el.batchError.hidden = false;
-      el.batchError.textContent = "Für die angezeigten Zeilen gibt es noch keine Prüfberichte.";
+  async function downloadZip(b, items, stem) {
+    const withReport = items.filter((it) => it.report);
+    if (!withReport.length) {
+      batchMessage(b.imported ? "Nach einem Import sind keine Prüfberichte vorhanden – exportieren lassen sich Liste und Meldungen."
+        : "Für die angezeigten Zeilen gibt es noch keine Prüfberichte.", true);
       return;
     }
-    try {
-      const used = new Set(["uebersicht.csv"]);
-      const entries = items.map((it) => ({ name: reportEntryName(it.path, used), ...it.report }));
-      const csv = new TextEncoder().encode(batchCsv(b));
-      entries.push({ name: "uebersicht.csv", data: new Blob([csv]), crc: crc32(csv), size: csv.length, method: 0 });
-      saveBlob(zipBlob(entries), `pruefberichte-${today()}.zip`);
-    } catch (e) {
-      el.batchError.hidden = false;
-      el.batchError.textContent = e.message;
+    batchMessage("ZIP wird erstellt…", false);
+    const lists = [
+      [`${stem}-liste.csv`, listCsvParts(items)],
+      [`${stem}-meldungen.csv`, msgsCsvParts(items)],
+      [`${stem}-liste.json`, listJsonParts(b, items)],
+      [`${stem}-meldungen.json`, msgsJsonParts(b, items)],
+    ];
+    const used = new Set(lists.map(([n]) => n.toLowerCase()));
+    const entries = withReport.map((it) => ({ name: reportEntryName(it.path, used), ...it.report }));
+    for (const [name, parts] of lists) {
+      const bytes = new Uint8Array(await new Blob(parts).arrayBuffer());
+      entries.push({ name, ...(await packBytes(bytes)) });
     }
+    saveBlob(zipBlob(entries), `${stem}-pruefberichte.zip`);
+    el.batchInfo.hidden = true;
+  }
+
+  /* ------------------------------ Import -------------------------------- */
+
+  /* Import der JSON-Exporte: Liste (…-liste.json) und/oder Meldungen (…-meldungen.json).
+     Beide tragen die Kennung des Prüflaufs (run); Meldungen werden nur einer Liste desselben
+     Laufs zugeordnet, Zeile für Zeile über die Nr. und zur Kontrolle über den Dateipfad. */
+
+  async function runImport(files) {
+    try {
+      const docs = [];
+      for (const f of files) {
+        let j;
+        try { j = JSON.parse(await f.text()); } catch { throw new Error(`${f.name}: keine gültige JSON-Datei.`); }
+        if (j?.format !== LIST_FORMAT && j?.format !== MSGS_FORMAT) throw new Error(`${f.name}: kein Export der Stapelprüfung dieses Viewers.`);
+        if (j.version !== 1) throw new Error(`${f.name}: Exportversion ${j.version} wird nicht unterstützt.`);
+        if (!Array.isArray(j.items)) throw new Error(`${f.name}: Einträge fehlen.`);
+        docs.push(j);
+      }
+      const lists = docs.filter((j) => j.format === LIST_FORMAT), msgs = docs.filter((j) => j.format === MSGS_FORMAT);
+      if (lists.length > 1 || msgs.length > 1) throw new Error("Bitte höchstens eine Liste und eine Meldungsdatei auf einmal importieren.");
+      let b = state.batch;
+      if (lists.length) b = batchFromList(lists[0]);
+      else if (!b) throw new Error("Zu den Meldungen fehlt die Liste. Bitte die Liste (…-liste.json) zuerst oder zusammen mit den Meldungen importieren.");
+      else if (b.running) throw new Error("Die Prüfung läuft noch. Meldungen lassen sich erst danach importieren.");
+      const info = [];
+      if (lists.length) info.push(`Liste mit ${fmtInt(b.items.length)} Zeilen importiert (Prüflauf ${fmtRun(b.run)}).`);
+      if (msgs.length) {
+        const r = attachMsgs(b, msgs[0]);   // wirft bei fremdem Prüflauf, bevor etwas geändert ist
+        info.push(`Meldungen für ${fmtInt(r.matched)} Zeilen zugeordnet.`);
+        if (r.missing) info.push(`${fmtInt(r.missing)} Einträge ohne passende Zeile in der Liste übersprungen.`);
+        const without = b.items.filter((it) => !it.msgs && it.status === "done").length;
+        if (without) info.push(`${fmtInt(without)} Zeilen ohne Meldungen im Import.`);
+      } else if (lists.length) {
+        info.push("Meldungen je Dokument lassen sich mit „Importieren…“ ergänzen (…-meldungen.json desselben Laufs).");
+      }
+      if (lists.length) installBatch(b);
+      else { b.dirty = true; if (location.hash.startsWith("#/liste")) showBatch(); else go("#/liste"); }
+      batchMessage(info.join(" "), false);
+    } catch (e) {
+      if (state.batch && location.hash.startsWith("#/liste")) batchMessage(e.message, true);
+      else showError(e.message);
+    }
+  }
+
+  const str = (v) => (v == null || v === "" ? undefined : String(v));
+  const int = (v) => (Number.isInteger(Number(v)) && Number(v) >= 0 ? Number(v) : undefined);
+
+  function batchFromList(j) {
+    const seen = new Set();
+    const items = j.items.map((x) => {
+      const nr = Number(x?.nr);
+      if (!Number.isInteger(nr) || nr < 1) throw new Error("Liste: ungültige Nr. in einem Eintrag.");
+      if (seen.has(nr)) throw new Error(`Liste: Nr. ${nr} kommt doppelt vor.`);
+      seen.add(nr);
+      const failed = x.status === "failed";
+      const it = {
+        nr, path: str(x.path) || `(ohne Namen ${nr})`, file: null, status: failed ? "failed" : "done",
+        cls: CLS_SET.has(x.cls) ? x.cls : "warn", verdict: str(x.verdict) || "",
+        errors: int(x.errors) ?? 0, warnings: int(x.warnings) ?? 0, infos: int(x.infos) ?? 0,
+        message: str(x.message) || "", pdfIssues: int(x.pdfIssues) ?? 0,
+        codes: (Array.isArray(x.codes) ? x.codes : []).filter((c) => c && c.code != null).map((c) => ({
+          code: String(c.code), severity: c.severity === "warning" ? "warning" : "error", count: int(c.count) || 1 })),
+      };
+      for (const k of ["number", "issueDate", "dueDate", "currency", "seller", "sellerVat", "buyer", "profile", "scenario", "format"]) it[k] = str(x[k]);
+      it.due = numOrNull(x.due) ?? undefined;
+      return it;
+    }).sort((a, b) => a.nr - b.nr);
+    items.forEach((it, idx) => { it.idx = idx; });
+    const b = newBatch(items, { run: str(j.run) || "(unbekannt)", skipped: int(j.skipped) || 0, imported: true, tookMs: null });
+    for (const r of Array.isArray(j.rules) ? j.rules : []) {
+      if (r?.code != null) ensureRule(b, String(r.code), r.severity === "warning" ? "warning" : "error", str(r.label));
+    }
+    for (const it of items) {
+      countItem(b, it);
+      if (it.status !== "done") continue;
+      for (const c of it.codes) ensureRule(b, c.code, c.severity, "");
+      registerDuplicates(b, it);
+      registerRules(b, it);
+      noteProfile(b, it);
+    }
+    return b;
+  }
+
+  function attachMsgs(b, j) {
+    if (String(j.run) !== b.run) {
+      throw new Error(`Die Meldungen stammen aus einem anderen Prüflauf (${fmtRun(j.run)}) als die Liste (${fmtRun(b.run)}). `
+        + "Liste und Meldungen müssen aus demselben Lauf exportiert sein.");
+    }
+    // erst alles prüfen, dann zuordnen: bei einem Fehler bleibt die Liste unverändert
+    const plan = [];
+    let missing = 0;
+    for (const e of j.items) {
+      const it = b.byNr.get(Number(e?.nr));
+      if (!it) { missing++; continue; }
+      if (String(e.path) !== it.path) {
+        throw new Error(`Nr. ${it.nr} gehört in der Liste zu „${it.path}“, in den Meldungen zu „${e.path}“ – Liste und Meldungen passen nicht zusammen.`);
+      }
+      if (!Array.isArray(e.messages)) throw new Error(`Meldungen: Nr. ${it.nr} hat keine Meldungsliste.`);
+      plan.push([it, e.messages]);
+    }
+    for (const [it, list] of plan) it.msgs = packMsgs(b, list.filter((m) => m && typeof m === "object"));
+    return { matched: plan.length, missing };
+  }
+
+  // Nach einem Import: Dateien wieder zuordnen (gleicher Pfad, sonst gleicher Pfad ohne den obersten
+  // Ordner, sonst eindeutiger Dateiname), damit sich die Zeilen mit allen Details öffnen lassen
+  function attachFiles(files) {
+    const b = state.batch;
+    if (!b) return;
+    const list = files.map((f) => ({ file: f, path: f.webkitRelativePath || f.name }));
+    const keys = [(p) => p, (p) => p.split("/").slice(1).join("/"), (p) => p.split("/").pop()];
+    const maps = keys.map((key) => {
+      const m = new Map();
+      for (const x of list) { const k = key(x.path).toLowerCase(); if (k) m.set(k, m.has(k) ? null : x.file); }
+      return m;
+    });
+    let n = 0;
+    const open = b.items.filter((it) => !it.file);
+    for (const it of open) {
+      for (let i = 0; i < keys.length; i++) {
+        const f = maps[i].get(keys[i](it.path).toLowerCase());
+        if (f) { it.file = f; n++; break; }
+      }
+    }
+    b.dirty = true;
+    renderBatch(b);
+    batchMessage(`${fmtInt(n)} von ${fmtInt(open.length)} Dateien zugeordnet.`
+      + (n < open.length ? " Die übrigen Zeilen zeigen weiter nur die importierten Angaben." : ""), false);
   }
 
   /* ------------------------------ Events ------------------------------- */
@@ -1243,6 +1862,19 @@
     handleFiles([...(el.folderInput.files || [])]);
     el.folderInput.value = "";
   });
+  el.btnImport.addEventListener("click", () => el.importInput.click());
+  $("#btn-batch-import").addEventListener("click", () => el.importInput.click());
+  el.importInput.addEventListener("change", () => {
+    const files = [...(el.importInput.files || [])];
+    el.importInput.value = "";
+    if (files.length) runImport(files);
+  });
+  $("#btn-batch-attach").addEventListener("click", () => el.attachInput.click());
+  el.attachInput.addEventListener("change", () => {
+    const files = [...(el.attachInput.files || [])];
+    el.attachInput.value = "";
+    if (files.length) attachFiles(files);
+  });
 
   ["dragenter", "dragover"].forEach((ev) => el.dropzone.addEventListener(ev, (e) => {
     e.preventDefault(); el.dropzone.classList.add("drag");
@@ -1256,47 +1888,111 @@
   });
   document.addEventListener("dragover", (e) => e.preventDefault());
   document.addEventListener("drop", (e) => e.preventDefault());
+  el.dzBatch.addEventListener("click", (e) => { const b = e.target.closest("[data-go]"); if (b) go(b.dataset.go); });
 
   $$(".tab-btn").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 
   el.validation.addEventListener("click", (e) => {
     const b = e.target.closest(".val-goto");
-    if (b) gotoLine(b.dataset.line);
+    if (b) { gotoLine(b.dataset.line); return; }
+    toggleValItem(e);
   });
+  el.bdMsgs.addEventListener("click", toggleValItem);
   $$(".btn-report-dl").forEach((b) => b.addEventListener("click", downloadReport));
 
+  // Importierte Zeile: zurück zur Liste, Datei auswählen und vollständig öffnen
+  el.bdStatus.addEventListener("click", (e) => { if (e.target.closest("[data-back]")) backToList(); });
+  $("#bd-pick").addEventListener("click", () => $("#bd-file").click());
+  $("#bd-file").addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    const it = state.item;
+    if (!f || !it) return;
+    it.file = f;
+    analyzeBlob(f, f.name, it);
+  });
+
+  // Zeile öffnen: eigene Adresse, damit Zurück im Browser wieder in die Liste führt
   el.batchTable.addEventListener("click", (e) => {
     const tr = e.target.closest("tr.b-open");
-    const it = tr && state.batch?.items[tr.dataset.i];
-    if (it) analyzeBlob(it.file, it.file.name);
+    if (!tr || !state.batch) return;
+    state.navFromList = true;
+    go("#/liste/" + tr.dataset.nr);
   });
-  $("#btn-batch-csv").addEventListener("click", downloadBatchCsv);
-  $("#btn-batch-zip").addEventListener("click", downloadBatchZip);
   $("#btn-batch-new").addEventListener("click", resetToStart);
 
-  // Ergebnisfilter, Suche, Sortierung (Spaltenkopf: aufsteigend -> absteigend -> Dateireihenfolge)
+  // Export-Menü: Eintrag wählen, Menü schließen; Klick daneben schließt es auch
+  const exportMenu = $("#batch-export");
+  exportMenu.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-export]");
+    if (!btn) return;
+    exportMenu.open = false;
+    runExport(btn.dataset.export);
+  });
+  document.addEventListener("click", (e) => { if (exportMenu.open && !exportMenu.contains(e.target)) exportMenu.open = false; });
+
+  // Ergebnisfilter, Suche, Spaltenfilter, Sortierung (Spaltenkopf: aufsteigend -> absteigend -> Dateireihenfolge)
   $("#batch-filters").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-bf]");
     const b = state.batch;
     if (!btn || !b) return;
     b.view.filter = btn.dataset.bf;
     $$("[data-bf]").forEach((x) => x.classList.toggle("active", x === btn));
-    renderBatch();
+    const sel = $('[data-cf="result"]', el.colFilter);
+    sel.value = b.view.filter;
+    sel.classList.toggle("on", b.view.filter !== "all");
+    viewChanged(b);
   });
+  let typingTimer = 0;
+  const debounced = (fn) => { clearTimeout(typingTimer); typingTimer = setTimeout(fn, 200); };
   $("#batch-search").addEventListener("input", (e) => {
-    if (!state.batch) return;
-    state.batch.view.query = e.target.value.trim().toLowerCase();
-    renderBatchTable();
-    renderBatchSummary();
+    const b = state.batch;
+    if (!b) return;
+    const q = e.target.value.trim().toLowerCase();
+    debounced(() => { b.view.query = q; viewChanged(b); });
   });
+  el.colFilter.addEventListener("input", (e) => {
+    const b = state.batch;
+    if (!b || !e.target.matches("input[data-cf]")) return;
+    debounced(() => { readColFilters(b); viewChanged(b); });
+  });
+  el.colFilter.addEventListener("change", (e) => {
+    const b = state.batch;
+    if (!b || !e.target.matches("select[data-cf]")) return;   // Eingabefelder laufen über "input"
+    readColFilters(b);
+    viewChanged(b);
+  });
+  $("#batch-clear").addEventListener("click", () => { if (state.batch) clearFilters(state.batch); });
   $$("#batch-table th[data-sort]").forEach((th) => th.addEventListener("click", () => {
     const b = state.batch;
     if (!b) return;
     const s = b.view.sort, key = th.dataset.sort;
     b.view.sort = s?.key !== key ? { key, dir: 1 } : s.dir === 1 ? { key, dir: -1 } : null;
     sortBatch(b);
-    renderBatchTable();
+    renderTable(b);
   }));
+
+  // Seiten: Knöpfe, Seitennummer, Zeilen je Seite (unten: danach an den Tabellenanfang)
+  el.pagers.forEach((p) => {
+    p.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-page]");
+      const b = state.batch;
+      if (!btn || !b) return;
+      const pages = Math.ceil(b.visible.length / b.view.pageSize);
+      const to = { first: 0, prev: b.view.page - 1, next: b.view.page + 1, last: pages - 1 }[btn.dataset.page];
+      gotoPage(b, to, p.id === "batch-pager-bottom");
+    });
+    p.addEventListener("change", (e) => {
+      const b = state.batch;
+      if (!b) return;
+      if (e.target.matches(".bp-input")) gotoPage(b, Number(e.target.value) - 1, false);
+      else if (e.target.matches(".bp-size select")) {
+        const first = b.view.page * b.view.pageSize;   // erste sichtbare Zeile bleibt sichtbar
+        b.view.pageSize = Number(e.target.value);
+        gotoPage(b, Math.floor(first / b.view.pageSize), false);
+      }
+    });
+  });
 
   // Regelstatistik: Klick filtert die Tabelle auf die Dateien mit dieser Regel
   $("#batch-rules tbody").addEventListener("click", (e) => {
@@ -1304,18 +2000,18 @@
     const b = state.batch;
     if (!tr || !b) return;
     b.view.rule = b.view.rule === tr.dataset.rule ? null : tr.dataset.rule;
-    renderBatch();
+    viewChanged(b);
   });
   $("#batch-rule-chip").addEventListener("click", (e) => {
     if (!e.target.closest(".b-chip-x") || !state.batch) return;
     state.batch.view.rule = null;
-    renderBatch();
+    viewChanged(state.batch);
   });
-  $("#batch-rules-warn").addEventListener("change", renderBatchRules);
+  $("#batch-rules-warn").addEventListener("change", () => { if (state.batch) renderRules(state.batch); });
   $("#batch-rules-more").addEventListener("click", () => {
     if (!state.batch) return;
     state.batch.rulesAll = !state.batch.rulesAll;
-    renderBatchRules();
+    renderRules(state.batch);
   });
 
   $$("[data-sev]").forEach((b) => b.addEventListener("click", () => {
@@ -1324,5 +2020,7 @@
     renderValidation(state.res.validation);
   }));
 
+  window.addEventListener("hashchange", route);
   loadSamples();
+  route();
 })();

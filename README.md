@@ -8,11 +8,15 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
 ## Funktionen
 
 - **Drag & Drop** von XRechnung-XML (CII `CrossIndustryInvoice`, UBL `Invoice`/`CreditNote`)
-- **Stapelprüfung**: mehrere Dateien oder ganze Ordner auf einmal prüfen, Ergebnisliste zum
-  Sortieren und Filtern, häufigste Regelverstöße, Hinweis auf doppelte Rechnungen, CSV-Export und
-  alle Prüfberichte als ZIP (siehe [unten](#stapelprüfung))
+- **Stapelprüfung**: mehrere Dateien oder ganze Ordner auf einmal prüfen (mit den
+  Beispielrechnungen gemessen: 20.000 Dateien in unter einer Minute), Ergebnisliste als eigene Seite mit Blättern, Sortieren und Spaltenfiltern, häufigste
+  Regelverstöße, Hinweis auf doppelte Rechnungen; Liste und Prüfmeldungen je Dokument als CSV und
+  JSON exportieren, die JSON-Exporte später wieder importieren, alle Prüfberichte als ZIP
+  (siehe [unten](#stapelprüfung))
 - **ZUGFeRD-/Factur-X-PDFs**: die eingebettete Rechnungs-XML wird aus dem PDF/A-3-Container
   gelesen und wie eine XML-Rechnung geprüft und dargestellt
+- **Reine PDFs** ohne eingebettete Rechnungs-XML werden angezeigt, aber deutlich als
+  **keine elektronische Rechnung** gekennzeichnet (siehe [unten](#reine-pdfs))
 - **Validierung** mit dem KoSIT-Validator 1.6.3 gegen die offizielle
   XRechnung-Prüfkonfiguration 3.0.2 (XML-Schema, EN 16931- und XRechnung-Schematron);
   ZUGFeRD/Factur-X **EXTENDED** und **BASIC** zusätzlich mit den offiziellen Regeln von FeRD/FNFE-MPE
@@ -42,20 +46,37 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
 ### Stapelprüfung
 
 Werden mehrere Dateien ausgewählt oder abgelegt (auch ganze Ordner, samt Unterordnern), prüft
-die App sie nacheinander, je zwei gleichzeitig, und zeigt eine Liste mit Ergebnis, Anzahl der
+die App sie parallel und zeigt eine Liste mit laufender Nummer, Ergebnis, Anzahl der
 Fehler/Warnungen/Hinweise, Rechnungsnummer, Datum, Verkäufer, Profil, Betrag und Fälligkeit.
-Andere Dateien als `.xml` und `.pdf` werden übersprungen.
+Andere Dateien als `.xml` und `.pdf` werden übersprungen, ebenso versteckte und Systemdateien
+(Namen oder Ordner mit führendem Punkt wie `._rechnung.pdf` oder `.git`, sowie `__MACOSX`).
 
-- Ein Klick auf eine Zeile öffnet die Rechnung mit allen Details, „← Zur Liste“ führt zurück.
-  Dafür wird die Datei erneut geprüft. Die Liste selbst hält nur die Zusammenfassung, die
-  Regelcodes und den Prüfbericht (gleich beim Prüfen komprimiert), damit auch große Ordner den
+- **Tempo**: Für die Liste arbeitet der Server in einem schlanken Modus (`/api/analyze?mode=batch`):
+  ohne offizielle HTML-Darstellung, XML-Quelltext und Anhänge, die erst beim Öffnen einer Zeile
+  gebraucht werden. Er prüft mit so vielen Threads, wie der Rechner Kerne hat. Die Liste zählt bei
+  jeder fertigen Datei nur mit, statt alle Einträge neu durchzugehen, und hält nur die aktuelle
+  Seite im Browser. Gemessen mit den Beispielrechnungen auf einem Rechner mit 16 Threads:
+  2.000 Dateien mit eindeutigen Rechnungsnummern in 3,6 s (vorher 20,5 s), 20.000 in 41 s;
+  20.000 unveränderte Kopien der Beispiele (fast alle „doppelt“, mit ZUGFeRD-PDFs) in 34 s.
+  Echte Rechnungen mit vielen Positionen brauchen beim Prüfen länger.
+- **Eigene Seite**: Die Liste hat die Adresse `#/liste`, eine geöffnete Zeile `#/liste/<Nr.>`.
+  Zurück und Vor des Browsers funktionieren, „← Zur Liste“ führt an dieselbe Stelle zurück. Nach dem
+  Neuladen der Seite ist die Liste weg (die Dateien liegen nur im Speicher dieser Seite); die
+  Startseite weist auf eine vorhandene Liste hin.
+- **Seiten**: 50, 100, 250 oder 500 Zeilen je Seite, Blättern oben und unten.
+- Ein Klick auf eine Zeile öffnet die Rechnung mit allen Details. Dafür wird die Datei erneut
+  geprüft. Die Liste selbst hält nur die Zusammenfassung, die Prüfmeldungen (gleiche Texte nur
+  einmal) und den Prüfbericht (gleich beim Prüfen komprimiert), damit auch große Ordner den
   Browser-Speicher nicht füllen.
 - **Sortieren und Filtern**: Ein Klick auf eine Spaltenüberschrift sortiert (aufsteigend,
   absteigend, dann wieder Dateireihenfolge). Leere oder ungültige Werte und noch nicht geprüfte
   Dateien stehen immer am Ende. Läuft die Prüfung noch, wird erst am Ende neu sortiert, damit die
-  Zeilen nicht unter dem Mauszeiger springen. Filter nach Ergebnis (konform, nicht konform, nicht
-  geprüft, nicht lesbar, doppelt) und eine Suche über Dateiname, Rechnungsnummer, Verkäufer und
-  Käufer lassen sich kombinieren.
+  Zeilen nicht unter dem Mauszeiger springen. Unter jeder Überschrift steht ein **Spaltenfilter**:
+  Nr. (einzeln oder Bereich wie `100-200`), Text bei Datei, Rechnungsnummer und Verkäufer (Name
+  oder USt-IdNr.), Auswahl bei Ergebnis, Meldungen (mit Fehlern, Warnungen, Hinweisen oder ohne)
+  und Profil, von/bis bei Rechnungsdatum, Betrag und Fälligkeit. Dazu kommen die Knöpfe nach
+  Ergebnis und eine Suche über Dateiname, Rechnungsnummer, Verkäufer und Käufer. Alles lässt sich
+  kombinieren; „Filter zurücksetzen“ hebt alles auf.
 - **Häufigste Regelverstöße**: Über der Liste steht, welche Regeln in wie vielen Dateien und bei
   wie vielen Verkäufern verletzt sind, zuerst die fünf häufigsten, auf Wunsch alle und auch die
   Warnungen. Ein Klick auf eine Regel zeigt nur die Dateien mit diesem Verstoß. So fällt auf, ob
@@ -63,20 +84,53 @@ Andere Dateien als `.xml` und `.pdf` werden übersprungen.
   (z. B. `cvc-complex-type.2.4.a`).
 - **Doppelte Rechnungen**: Haben zwei Dateien dieselbe Rechnungsnummer (BT-1) und denselben
   Verkäufer (gleiche USt-IdNr. BT-31 oder gleicher Name BT-27), werden beide mit „doppelt“
-  markiert; der Tooltip nennt die anderen Dateien. Das ist ein Hinweis, keine Prüfregel: Auch
-  eine ZUGFeRD-PDF und die daraus gelesene XML derselben Rechnung gelten als doppelt.
-- **CSV exportieren** speichert die Liste für Excel (Semikolon, Dezimalkomma, UTF-8), mit den
-  verletzten Fehlerregeln und den Duplikaten je Datei. Texte aus den Rechnungen, die mit `=`, `+`,
-  `-` oder `@` beginnen, bekommen ein Hochkomma vorangestellt, damit Excel sie nicht als Formel
-  ausführt.
-- **Prüfberichte als ZIP** speichert den offiziellen HTML-Prüfbericht jeder Datei
-  (`<Dateiname>-pruefbericht.html`, Unterordner bleiben erhalten) und die Übersicht als
-  `uebersicht.csv`. Nicht lesbare Dateien haben keinen Bericht. Das ZIP entsteht im Browser,
-  ohne erneute Prüfung.
-- Ist ein Filter aktiv, enthalten **CSV und ZIP nur die angezeigten Zeilen**, in der angezeigten
-  Reihenfolge. So lassen sich z. B. nur die Berichte der nicht konformen Rechnungen eines
-  Lieferanten herunterladen.
+  markiert; der Tooltip nennt die anderen Dateien (bis zu 20). Dateien, die über eine dritte
+  zusammenhängen (gleiche USt-IdNr. wie die eine, gleicher Name wie die andere), bilden eine Gruppe.
+  Das ist ein Hinweis, keine Prüfregel: Auch eine ZUGFeRD-PDF und die daraus gelesene XML
+  derselben Rechnung gelten als doppelt.
+
+#### Exportieren
+
+Das Menü **Exportieren** speichert:
+
+| Export | Datei | Inhalt |
+|---|---|---|
+| Liste als CSV | `pruefung-<Start des Laufs>-liste.csv` | eine Zeile je Datei, für Excel |
+| Meldungen je Dokument als CSV | `…-meldungen.csv` | eine Zeile je Prüfmeldung (Fehler, Warnungen, Hinweise): Nr., Datei, Schweregrad, Code, Meldung, XPath-Pfad, Zeile |
+| Liste als JSON | `…-liste.json` | alles, was die App zum Wiederherstellen der Liste braucht |
+| Meldungen je Dokument als JSON | `…-meldungen.json` | alle Prüfmeldungen je Datei |
+| Prüfberichte + Listen als ZIP | `…-pruefberichte.zip` | den offiziellen HTML-Prüfbericht jeder Datei (`<Dateiname>-pruefbericht.html`, Unterordner bleiben erhalten) und die vier Dateien oben |
+
+- **Verknüpfung**: Jede Datei bekommt beim Start der Prüfung eine **laufende Nummer** (Spalte
+  „Nr.“, in Dateireihenfolge). Sie ändert sich durch Sortieren und Filtern nicht und steht in
+  allen Exporten; damit lassen sich Liste und Meldungen verknüpfen (z. B. in Excel per
+  `SVERWEIS`/`XVERWEIS` oder in Power Query). Alle Dateien eines Prüflaufs beginnen mit demselben
+  Namen (Datum und Uhrzeit des Starts).
+- Die CSV-Dateien sind für Excel gedacht: Semikolon, Dezimalkomma, UTF-8. Texte aus den Rechnungen,
+  die mit `=`, `+`, `-` oder `@` beginnen, bekommen ein Hochkomma vorangestellt, damit Excel sie
+  nicht als Formel ausführt.
+- Ist ein Filter aktiv, enthalten **alle Exporte nur die angezeigten Zeilen** (alle Seiten), in der
+  angezeigten Reihenfolge. So lassen sich z. B. nur die Berichte der nicht konformen Rechnungen
+  eines Lieferanten herunterladen. Die Nr. bleibt dabei die ursprüngliche.
+- Das ZIP entsteht im Browser, ohne erneute Prüfung. Nicht lesbare Dateien haben keinen Bericht.
 - Die Dateien bleiben im Browser und gehen nur an den lokalen Server.
+
+#### Importieren
+
+**Ergebnis importieren…** (Startseite) bzw. **Importieren…** (Liste) lädt die JSON-Exporte; JSON-Dateien
+lassen sich auch einfach auf die Startseite ziehen.
+
+- Die **Liste** (`…-liste.json`) stellt die Ergebnisliste wieder her, mit Regelstatistik,
+  Duplikaten, Sortieren und Filtern, ohne erneute Prüfung.
+- Die **Meldungen** (`…-meldungen.json`) lassen sich zusammen mit der Liste oder danach
+  importieren. Beide tragen die Kennung des Prüflaufs; Meldungen aus einem anderen Lauf werden
+  abgewiesen. Zugeordnet wird Zeile für Zeile über die Nr., zur Kontrolle muss auch der
+  Dateipfad übereinstimmen, sonst wird der Import abgebrochen und die Liste bleibt unverändert.
+- Ein Klick auf eine importierte Zeile zeigt ihre Eckdaten und Prüfmeldungen. Die Rechnung selbst
+  ist nach einem Import nicht vorhanden: Mit **Dateien zuordnen…** wählt man den Ordner mit den
+  Rechnungen (zugeordnet über den Pfad, sonst über den eindeutigen Dateinamen), danach öffnen sich
+  die Zeilen wieder mit allen Details. Prüfberichte (ZIP) gibt es nach einem Import nicht.
+- Eingelesen werden nur Exporte dieser App, keine Berichte der KoSIT-Kommandozeile.
 
 ![Stapelprüfung](docs/10-stapelpruefung.png)
 
@@ -159,6 +213,24 @@ Artikelnummern, Artikelbeschreibungen, Ansprechpartner und BIC):
 java -cp lib\pdfbox-app-3.0.8.jar tools\MakeZugferd.java samples\beispielrechnung-cii.xml samples\beispielrechnung-zugferd.pdf
 ```
 
+### Reine PDFs
+
+Ein PDF ohne eingebettete Rechnungs-XML (kein ZUGFeRD/Factur-X) ist keine E-Rechnung im Sinne
+von § 14 UStG, sondern eine „sonstige Rechnung“. Die App lehnt es nicht ab, sondern zeigt es mit
+einem deutlichen Hinweis an: Statusbanner „Keine elektronische Rechnung“, Erläuterung (u. a. zur
+Übergangszeit), Eckdaten des Dokuments (Seiten, PDF-Version, PDF/A, Titel, Autor,
+Erzeuger, Textebene oder Scan) und das PDF selbst im Browser-PDF-Viewer. Geprüft wird nichts.
+Das PDF wird dafür direkt aus der lokalen Datei angezeigt, nicht über den Server. In der
+Stapelprüfung erscheinen solche Dateien als „keine E-Rechnung“ mit eigenem Filter. Beschädigte
+oder kennwortgeschützte PDFs gelten weiter als „nicht lesbar“; ein PDF mit einer XML, die keine
+Rechnung ist, meldet „Unbekanntes Format“.
+
+`samples/beispiel-pdf-ohne-e-rechnung.pdf` ist ein solches PDF, erzeugt mit
+
+```
+java -cp lib\pdfbox-app-3.0.8.jar tools\MakePlainPdf.java samples\beispiel-pdf-ohne-e-rechnung.pdf
+```
+
 ## Ansichten
 
 | | |
@@ -203,6 +275,7 @@ xrechnung-visualizer/
 ├─ start.bat                  Start (Java + Browser)
 ├─ app/XRechnungViewer.java   Webserver + Pipeline (eine Datei, Java 21)
 ├─ tools/MakeZugferd.java     erzeugt Test-PDF (PDF/A-3b oder einfach) mit eingebetteter XML
+├─ tools/MakePlainPdf.java    erzeugt ein reines Rechnungs-PDF ohne XML (keine E-Rechnung)
 ├─ web/                       Oberfläche (HTML/CSS/JS, ohne Frameworks)
 ├─ samples/                   Beispieldateien (CII, UBL, Gutschrift, Fehlerfall, ZUGFeRD-PDF)
 ├─ vendor/                    offizielle KoSIT-Komponenten (Apache-2.0)
