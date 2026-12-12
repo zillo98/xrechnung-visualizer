@@ -117,7 +117,6 @@
   ];
 
   window.RejectDefaults = {
-    version: 1,
     entries: entries.map(([code, note, except]) => (except ? { code, note, except: true } : { code, note })),
   };
 })();

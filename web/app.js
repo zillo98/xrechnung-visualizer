@@ -103,6 +103,11 @@
   /* ------------------------------ Helpers ------------------------------ */
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const lc = (s) => (s == null ? "" : String(s).toLowerCase());
+  // Text einzeilig: Leerraum zusammenfassen, auf max Zeichen kürzen
+  const oneLine = (s, max) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+  // Vom Server bei jedem Hochladen und Ändern verlangt, damit fremde Webseiten das nicht können
+  const UI_HEADER = { "X-Requested-With": "XRechnungViewer" };
 
   /* ----------------------- Zurückweisungsgründe ------------------------ */
 
@@ -121,11 +126,11 @@
   function rejectEntries(raw) {
     const seen = new Set(), out = [];
     for (const x of Array.isArray(raw) ? raw : []) {
-      const code = String((typeof x === "string" ? x : x?.code) ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+      const code = oneLine(typeof x === "string" ? x : x?.code, 120);
       const key = code.toLowerCase();
       if (!code || seen.has(key) || out.length >= REJECT_MAX) continue;
       seen.add(key);
-      const e = { code, note: String((typeof x === "string" ? "" : x?.note) ?? "").replace(/\s+/g, " ").trim().slice(0, 500) };
+      const e = { code, note: oneLine(typeof x === "string" ? "" : x?.note, 500) };
       if (x?.except === true && !code.includes("*")) e.except = true;   // Ausnahmen nur für genaue Codes
       out.push(e);
     }
@@ -144,20 +149,30 @@
     }
   }
 
-  // Eintrag der Liste, der für diesen Code gilt (genauer Code vor Muster), sonst null.
-  // Ein Eintrag mit except ist eine Ausnahme: der Code ist dann kein Zurückweisungsgrund.
+  // Muster der Liste, das auf den Code passt, sonst null
+  const rejectPattern = (code) => { const key = lc(code); return reject.patterns.find((p) => p.re.test(key))?.entry || null; };
+
+  // Eintrag der Liste, der für diesen Code gilt (genauer Code vor Muster), sonst null
   function rejectHit(code) {
-    const key = String(code ?? "").toLowerCase();
+    const key = lc(code);
     if (!key) return null;
     let hit = reject.cache.get(key);
     if (hit === undefined) {
-      hit = reject.exact.get(key) || reject.patterns.find((p) => p.re.test(key))?.entry || null;
+      hit = reject.exact.get(key) || rejectPattern(key);
       reject.cache.set(key, hit);
     }
     return hit;
   }
-  const isRejectCode = (code) => { const hit = rejectHit(code); return !!hit && !hit.except; };
-  const rejectPattern = (code) => reject.patterns.find((p) => p.re.test(String(code ?? "").toLowerCase()))?.entry || null;
+
+  // Einstufung eines Codes. kind: "none" = steht nicht auf der Liste, "except" = Ausnahme von einem
+  // Muster, "pattern" = über ein Muster erfasst, "exact" = als genauer Code eingetragen.
+  // on: der Code ist ein Zurückweisungsgrund.
+  function rejectState(code) {
+    const hit = rejectHit(code);
+    const kind = !hit ? "none" : hit.except ? "except" : hit.code.includes("*") ? "pattern" : "exact";
+    return { hit, kind, on: kind === "pattern" || kind === "exact" };
+  }
+  const isRejectCode = (code) => rejectState(code).on;
 
   function rejectSet(entries, custom) {
     reject.entries = entries;
@@ -192,16 +207,18 @@
     rejectApplied();
   }
 
-  // Speichern nacheinander, damit bei schnellen Änderungen der letzte Stand gewinnt
+  // Speichern nacheinander, damit bei schnellen Änderungen der letzte Stand gewinnt.
+  // Die Standardliste (reject.custom = false) wird nicht gespeichert, sondern die Datei gelöscht.
   let rejectSaving = Promise.resolve();
-  function rejectSave(reset) {
+  function rejectSave() {
+    const reset = !reject.custom;
     reject.status = "Speichere…";
     reject.error = "";
     const body = reset ? null : rejectJson();
     rejectSaving = rejectSaving.then(async () => {
       try {
         const r = await fetch("/api/reject-list", { method: reset ? "DELETE" : "PUT",
-          headers: { "Content-Type": "application/json", "X-Requested-With": "XRechnungViewer" }, body });
+          headers: { "Content-Type": "application/json", ...UI_HEADER }, body });
         if (!r.ok) throw new Error(r.status === 404 ? "der laufende Server kennt die Liste noch nicht – bitte neu bauen und starten" : `Server antwortet mit ${r.status}`);
         reject.status = reset ? "Standardliste wiederhergestellt." : `Gespeichert um ${new Date().toLocaleTimeString("de-DE")}.`;
       } catch (e) {
@@ -213,17 +230,18 @@
   }
 
   // Liste geändert: speichern und alles, was vom Ergebnis abhängt, neu einstufen
-  function rejectChanged() {
+  // (keepTable: Tabelle des Editors stehen lassen)
+  function rejectChanged(keepTable) {
     reject.custom = true;
     rejectCompile();
-    rejectSave(false);
-    rejectApplied();
+    rejectSave();
+    rejectApplied(keepTable);
   }
 
   function rejectAdd(code, note, except) {
     const [e] = rejectEntries([{ code, note, except }]);
     if (!e) return false;
-    const old = reject.entries.find((x) => x.code.toLowerCase() === e.code.toLowerCase());
+    const old = reject.entries.find((x) => lc(x.code) === lc(e.code));
     if (old) { if (e.note) old.note = e.note; if (e.except) old.except = true; else delete old.except; }
     else reject.entries.push(e);
     rejectChanged();
@@ -233,31 +251,29 @@
   // Einen Code umstufen: Zurückweisungsgrund <-> tolerierbar. Fällt er unter ein Muster, entsteht
   // bzw. verschwindet eine Ausnahme; sonst kommt er auf die Liste oder wird heruntergenommen.
   function rejectToggle(code) {
-    const exact = reject.exact.get(String(code).toLowerCase());
-    if (exact) {
-      // Eintrag entfernen; bleibt der Code danach über ein Muster Zurückweisungsgrund, stattdessen Ausnahme
-      if (!exact.except && rejectPattern(code)) { exact.except = true; exact.note = ""; rejectChanged(); }
-      else rejectRemove(code);
-    } else if (rejectPattern(code)) rejectAdd(code, "", true);
-    else rejectAdd(code, "");
+    const exact = reject.exact.get(lc(code)), pattern = rejectPattern(code);
+    if (!exact) rejectAdd(code, "", !!pattern);
+    // Eintrag entfernen; bleibt der Code danach über ein Muster Zurückweisungsgrund, stattdessen Ausnahme
+    else if (!exact.except && pattern) { exact.except = true; exact.note = ""; rejectChanged(); }
+    else rejectRemove(code);
   }
 
   function rejectRemove(code) {
-    const key = String(code).toLowerCase();
+    const key = lc(code);
     const n = reject.entries.length;
-    reject.entries = reject.entries.filter((x) => x.code.toLowerCase() !== key);
+    reject.entries = reject.entries.filter((x) => lc(x.code) !== key);
     if (reject.entries.length !== n) rejectChanged();
   }
 
   // Ergebnis einer Datei mit Fehlern: zurückweisbar, wenn mindestens ein Fehlercode auf der Liste steht
   function errorVerdict(codes) {
-    const hits = [...new Set(codes)].filter(isRejectCode);
     // ohne bekannte Fehlercodes (z. B. alter Import) nicht als tolerierbar ausgeben
-    if (hits.length || !codes.length) {
-      return { cls: "err", icon: "✕", title: "Nicht konform – Zurückweisungsgrund liegt vor", short: "nicht konform", rejects: hits };
+    if (!codes.length || codes.some((c) => isRejectCode(c))) {
+      return { cls: "err", icon: "✕", title: "Nicht konform – Zurückweisungsgrund liegt vor", short: "nicht konform" };
     }
-    return { cls: "tol", icon: "≈", title: "Regelverstöße ohne Zurückweisungsgrund – tolerierbar", short: "tolerierbar", rejects: [] };
+    return { cls: "tol", icon: "≈", title: "Regelverstöße ohne Zurückweisungsgrund – tolerierbar", short: "tolerierbar" };
   }
+  const TOL_TIP = "Fehler vorhanden, aber keiner steht auf der Liste der Zurückweisungsgründe";
   const errorCodes = (msgs) => (msgs || []).filter((x) => x.severity === "error").map((x) => ruleKey(x.code, x.text));
 
   // digits: höchste Zahl an Nachkommastellen (Einzelpreise dürfen mehr als zwei haben)
@@ -367,8 +383,7 @@
     setBusy(true);
     try {
       const r = await fetch("/api/analyze?name=" + encodeURIComponent(name), {
-        // X-Requested-With: vom Server verlangt, damit fremde Webseiten nicht hochladen können
-        method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Requested-With": "XRechnungViewer" }, body,
+        method: "POST", headers: { "Content-Type": "application/octet-stream", ...UI_HEADER }, body,
       });
       const res = await r.json();
       // inzwischen weiter navigiert (z. B. Zurück während der Prüfung): Ergebnis verwerfen
@@ -898,31 +913,32 @@
   // Einstufung eines Fehlers nach der Liste, mit Knopf zum Umstufen
   function rejectInfo(m) {
     if (!m.code) return "";
-    const hit = rejectHit(m.code), on = !!hit && !hit.except;
+    const { hit, kind, on } = rejectState(m.code);
     const code = `<code>${esc(m.code)}</code>`, note = hit?.note ? ` – ${esc(hit.note)}` : "";
-    let text;
-    if (!hit) text = `<b>Kein Zurückweisungsgrund:</b> ${code} steht nicht auf der Liste.`;
-    else if (hit.except) text = `<b>Kein Zurückweisungsgrund:</b> ${code} ist als Ausnahme von einem Muster eingetragen${note}.`;
-    else if (hit.code.includes("*")) text = `<b>Zurückweisungsgrund</b> über das Muster <code>${esc(hit.code)}</code>${note}.`;
-    else text = `<b>Zurückweisungsgrund:</b> ${code} steht auf der Liste${note}.`;
+    const text = {
+      none: `<b>Kein Zurückweisungsgrund:</b> ${code} steht nicht auf der Liste.`,
+      except: `<b>Kein Zurückweisungsgrund:</b> ${code} ist als Ausnahme von einem Muster eingetragen${note}.`,
+      pattern: `<b>Zurückweisungsgrund</b> über das Muster <code>${esc(hit?.code)}</code>${note}.`,
+      exact: `<b>Zurückweisungsgrund:</b> ${code} steht auf der Liste${note}.`,
+    }[kind];
     return `<div class="val-reject${on ? " on" : ""}"><span>${text}</span>
       <button class="btn small" data-rj-toggle="${esc(m.code)}">${on ? "Künftig tolerieren" : "Als Zurückweisungsgrund aufnehmen"}</button>
-      <button class="btn small" data-go="#/zurueckweisung">Liste bearbeiten</button></div>`;
+      <button class="btn small" data-rj-open>Liste bearbeiten</button></div>`;
   }
 
-  // Klicks in einer Meldungsliste, die die Liste der Zurückweisungsgründe betreffen
+  // Klicks auf die Knöpfe zur Liste der Zurückweisungsgründe: Code umstufen, Editor öffnen
   function rejectClick(e) {
-    const toggle = e.target.closest("[data-rj-toggle]"), nav = e.target.closest("[data-go]");
+    const toggle = e.target.closest("[data-rj-toggle]"), open = e.target.closest("[data-rj-open]");
     if (toggle) rejectToggle(toggle.dataset.rjToggle);
-    else if (nav) openReject();
-    return !!(toggle || nav);
+    else if (open) openReject();
+    return !!(toggle || open);
   }
 
   // Meldungsliste neu zeichnen und aufgeklappte Meldungen offen lassen
   function redrawMsgs(box, html) {
     const open = new Set($$(".val-item.open", box).map((x) => x.dataset.key));
     box.innerHTML = html;
-    $$(".val-item", box).forEach((x) => { if (open.has(x.dataset.key)) { x.classList.add("open"); x.dataset.open = "1"; } });
+    if (open.size) $$(".val-item", box).forEach((x) => { if (open.has(x.dataset.key)) { x.classList.add("open"); x.dataset.open = "1"; } });
   }
 
   // Meldung auf-/zuklappen (Klick auf die Kopfzeile)
@@ -1164,7 +1180,7 @@
     if (it.file.size > MAX_BYTES) { it.status = "failed"; it.message = "Datei größer als 20 MB"; return; }
     try {
       const r = await fetch("/api/analyze?mode=batch&name=" + encodeURIComponent(it.file.name), {
-        method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Requested-With": "XRechnungViewer" },
+        method: "POST", headers: { "Content-Type": "application/octet-stream", ...UI_HEADER },
         body: it.file,
       });
       const res = await r.json();
@@ -1230,20 +1246,28 @@
     else if (CLS_SET.has(it.cls)) c[it.cls]++;
   }
 
+  // Fehlercodes einer Zeile; die davon, die auf der Liste der Zurückweisungsgründe stehen
+  const itemErrorCodes = (it) => (it.codes || []).filter((c) => c.severity === "error").map((c) => c.code);
+  const rejectCodesOf = (it) => itemErrorCodes(it).filter((c) => isRejectCode(c));
+
   // Ergebnis einer Zeile mit Fehlern aus ihren Fehlercodes bestimmen (nach geänderter Liste, nach Import)
   function classifyItem(it) {
     if (it.status !== "done" || (it.cls !== "err" && it.cls !== "tol")) return;
-    const vd = errorVerdict((it.codes || []).filter((c) => c.severity === "error").map((c) => c.code));
+    const vd = errorVerdict(itemErrorCodes(it));
     it.cls = vd.cls;
     it.verdict = vd.short;
   }
 
   function reclassifyBatch(b) {
+    let changed = false;
     for (const it of b.items) {
       const old = it.cls;
       classifyItem(it);
-      if (it.cls !== old && it.counted) { b.counts[old]--; b.counts[it.cls]++; }
+      if (it.cls === old) continue;
+      changed = true;
+      if (it.counted) { b.counts[old]--; b.counts[it.cls]++; }
     }
+    if (!changed) return;   // Sortierung und Filter hängen nur am Ergebnis der Zeilen
     if (b.view.sort?.key === "verdict" && !b.running) sortBatch(b);
     b.dirty = true;
   }
@@ -1260,7 +1284,7 @@
     const b = state.batch;
     if (b) {
       reclassifyBatch(b);
-      if (!el.batch.hidden) renderBatch(b);
+      if (!el.batch.hidden) { renderTable(b); renderSummary(b); renderRules(b); }
       if (!el.batchDoc.hidden && state.item) renderBatchDoc(b, state.item);
     }
     if (el.rejectView.hidden || keepTable) renderRejectHead(); else renderReject();
@@ -1328,7 +1352,6 @@
      den Index); die Ansicht arbeitet mit einer eigenen Reihenfolge (order) und der gefilterten
      Liste (visible), die nur bei Bedarf (dirty) neu berechnet wird. Im DOM steht nur eine Seite. */
 
-  const lc = (s) => (s == null ? "" : String(s).toLowerCase());
   const numOrNull = (v) => { const n = Number(v); return v == null || v === "" || !Number.isFinite(n) ? null : n; };
   // Datum als JJJJ-MM-TT (auch aus CII-Format 102: JJJJMMTT), sonst null
   function normDate(v) {
@@ -1515,12 +1538,10 @@
       <td class="r">${money(it.due, it.currency)}</td><td>${fmtDate(it.dueDate) || "–"}</td>`;
   }
 
-  // Fehlercodes einer Zeile, die auf der Liste der Zurückweisungsgründe stehen
-  const rejectCodesOf = (it) => (it.codes || []).filter((c) => c.severity === "error" && isRejectCode(c.code)).map((c) => c.code);
   function verdictTip(it) {
     const lines = [];
     if (it.cls === "err" && it.errors) lines.push("Zurückweisungsgründe: " + (rejectCodesOf(it).join(", ") || "Fehlercodes unbekannt"));
-    if (it.cls === "tol") lines.push("Fehler vorhanden, aber keiner steht auf der Liste der Zurückweisungsgründe");
+    if (it.cls === "tol") lines.push(TOL_TIP);
     lines.push(it.scenario || it.message || "");
     return lines.filter(Boolean).join("\n");
   }
@@ -1544,7 +1565,7 @@
       `${fmtInt(b.items.length)} Dateien`,
       `<span class="b-sum ok">${fmtInt(c.ok)} konform</span>`,
       `<span class="b-sum err" title="Mindestens ein Fehler steht auf der Liste der Zurückweisungsgründe">${fmtInt(c.err)} nicht konform</span>`,
-      `<span class="b-sum tol" title="Fehler vorhanden, aber keiner steht auf der Liste der Zurückweisungsgründe">${fmtInt(c.tol)} tolerierbar</span>`,
+      `<span class="b-sum tol" title="${TOL_TIP}">${fmtInt(c.tol)} tolerierbar</span>`,
       `<span class="b-sum warn">${fmtInt(c.warn)} nicht geprüft</span>`,
     ];
     if (c.none) parts.push(`<span class="b-sum none" title="PDF ohne eingebettete Rechnungsdaten">${fmtInt(c.none)} keine E-Rechnung</span>`);
@@ -1750,10 +1771,13 @@
   // Spalte "Zurückweisungsgrund" der Regelstatistik: Klick stuft den Code um
   function ruleRejectCell(r) {
     if (r.severity !== "error") return `<span class="br-na" title="Nur Fehler können Zurückweisungsgründe sein">–</span>`;
-    const hit = rejectHit(r.code), on = !!hit && !hit.except;
-    const why = !hit ? "Steht nicht auf der Liste der Zurückweisungsgründe"
-      : hit.except ? "Als Ausnahme von einem Muster eingetragen"
-      : hit.code.includes("*") ? `Über das Muster ${hit.code} auf der Liste` : "Steht auf der Liste der Zurückweisungsgründe";
+    const { hit, kind, on } = rejectState(r.code);
+    const why = {
+      none: "Steht nicht auf der Liste der Zurückweisungsgründe",
+      except: "Als Ausnahme von einem Muster eingetragen",
+      pattern: `Über das Muster ${hit?.code} auf der Liste`,
+      exact: "Steht auf der Liste der Zurückweisungsgründe",
+    }[kind];
     return `<button class="btn small br-rej${on ? " on" : ""}" data-rj-toggle="${esc(r.code)}"
       title="${esc(why)} – Klick stuft um">${on ? "ja" : "nein"}</button>`;
   }
@@ -1839,8 +1863,7 @@
 
   async function rejectImport(file) {
     try {
-      const entries = rejectParse(await file.text());
-      rejectSet(entries, true);
+      reject.entries = rejectParse(await file.text());
       rejectChanged();   // speichert und stuft alles neu ein
     } catch (e) {
       reject.error = `${file.name}: ${e.message}.`;
@@ -1850,7 +1873,7 @@
 
   function rejectReset() {
     rejectSet(rejectDefaults(), false);
-    rejectSave(true);
+    rejectSave();
     rejectApplied();
   }
 
@@ -1935,7 +1958,7 @@
     ["Zu zahlen", (it) => csvNum(it.due)], ["Währung", (it) => csvText(it.currency)],
     ["Fällig am", (it) => csvText(plainDate(it.dueDate))],
     ["PDF-Auffälligkeiten", (it) => it.pdfIssues ?? ""],
-    ["Fehlerregeln", (it) => csvText((it.codes || []).filter((c) => c.severity === "error").map((c) => c.code).join(", "))],
+    ["Fehlerregeln", (it) => csvText(itemErrorCodes(it).join(", "))],
     ["Zurückweisungsgründe", (it) => csvText(rejectCodesOf(it).join(", "))],
     ["Warnungsregeln", (it) => csvText((it.codes || []).filter((c) => c.severity === "warning").map((c) => c.code).join(", "))],
     ["Doppelt mit Nr.", (it) => csvText(dupList(it, (d) => d.nr, ", "))],
@@ -2434,13 +2457,9 @@
 
   // Regelstatistik: Klick filtert die Tabelle auf die Dateien mit dieser Regel
   $("#batch-rules tbody").addEventListener("click", (e) => {
+    if (rejectClick(e)) return;   // Zurückweisungsgrund umschalten, ohne die Tabelle zu filtern
     const tr = e.target.closest("tr[data-rule]");
     const b = state.batch;
-    const toggle = e.target.closest("[data-rj-toggle]");
-    if (toggle) {   // Zurückweisungsgrund umschalten, ohne die Tabelle zu filtern
-      rejectToggle(toggle.dataset.rjToggle);
-      return;
-    }
     if (!tr || !b) return;
     b.view.rule = b.view.rule === tr.dataset.rule ? null : tr.dataset.rule;
     viewChanged(b);
@@ -2481,18 +2500,13 @@
   });
   // Begründung geändert: speichern, ohne die Tabelle neu zu zeichnen (sonst verliert das Feld den Fokus)
   el.rejectBody.addEventListener("change", (e) => {
-    const tr = e.target.closest("tr[data-code]");
-    const entry = tr && reject.exact.get(tr.dataset.code.toLowerCase()) || reject.entries.find((x) => x.code === tr?.dataset.code);
-    if (!entry || !e.target.matches(".rj-note")) return;
-    entry.note = e.target.value.replace(/\s+/g, " ").trim();
-    reject.custom = true;
-    rejectSave(false);
-    rejectApplied(true);
+    const code = e.target.closest("tr[data-code]")?.dataset.code;
+    const entry = e.target.matches(".rj-note") && reject.entries.find((x) => x.code === code);
+    if (!entry) return;
+    entry.note = oneLine(e.target.value, 500);
+    rejectChanged(true);
   });
-  $("#rj-tol").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-rj-toggle]");
-    if (btn) rejectToggle(btn.dataset.rjToggle);
-  });
+  $("#rj-tol").addEventListener("click", rejectClick);
   $("#rj-export").addEventListener("click", () => saveBlob(new Blob([rejectJson()], { type: "application/json" }), "zurueckweisungsgruende.json"));
   $("#rj-import").addEventListener("click", () => $("#rj-file").click());
   $("#rj-file").addEventListener("change", (e) => {

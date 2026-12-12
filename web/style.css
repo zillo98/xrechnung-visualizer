@@ -19,6 +19,7 @@
   --none-bg: #f1eaf8;
   --tol: #0b6e7c;
   --tol-bg: #e0f3f5;
+  --tol-line: #b3dde2;
   --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
   --radius: 12px;
 }
@@ -92,7 +93,7 @@ main { max-width: 1400px; margin: 0 auto; padding: 24px 28px 60px; }
 .status.err .status-title { color: var(--err); }
 .status.warn { background: var(--warn-bg); border-color: var(--warn-line); }
 .status.warn .status-title { color: var(--warn); }
-.status.tol { background: var(--tol-bg); border-color: #b3dde2; }
+.status.tol { background: var(--tol-bg); border-color: var(--tol-line); }
 .status.tol .status-title { color: var(--tol); }
 .status.neutral { background: var(--card); border-color: var(--line); }
 .status .status-file { margin-left: auto; color: var(--ink-soft); font-size: 13px; font-family: var(--mono); }
@@ -245,7 +246,7 @@ tr.sub-row .line-name { padding-left: 22px; }
 .sev-error .val-group-head { background: var(--err-bg); color: var(--err); }
 .sev-error .val-code { background: var(--err-bg); border-color: #f2c4c0; color: var(--err); }
 .sev-tol .val-group-head { background: var(--tol-bg); color: var(--tol); }
-.sev-tol .val-code { background: var(--tol-bg); border-color: #b3dde2; color: var(--tol); }
+.sev-tol .val-code { background: var(--tol-bg); border-color: var(--tol-line); color: var(--tol); }
 .sev-warning .val-group-head { background: var(--warn-bg); color: var(--warn); }
 .sev-warning .val-code { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn); }
 .sev-info .val-group-head { background: var(--info-bg); color: var(--info); }
@@ -505,7 +506,7 @@ footer {
 .val-reject.on { border-left-color: var(--err); background: var(--err-bg); }
 .val-reject > span { flex: 1 1 320px; }
 .val-reject code { background: rgba(255,255,255,.7); padding: 1px 5px; border-radius: 4px; }
-.br-rej { min-width: 52px; padding: 2px 10px; background: var(--tol-bg); border-color: #b3dde2; color: var(--tol); font-weight: 600; }
+.br-rej { min-width: 52px; padding: 2px 10px; background: var(--tol-bg); border-color: var(--tol-line); color: var(--tol); font-weight: 600; }
 .br-rej.on { background: var(--err-bg); border-color: #f2c4c0; color: var(--err); }
 .br-na { color: var(--ink-soft); }
 .btn.danger { background: var(--err); border-color: var(--err); color: #fff; }
