@@ -171,22 +171,40 @@ Adresse `#/zurueckweisung`) legt fest, welche Fehlercodes zählen:
 
 - **Formatfehler** (`cvc-*`, XML-Schema verletzt): Die Datei ist dann keine E-Rechnung im Sinne von
   § 14 UStG, sondern eine „sonstige Rechnung“ (BMF-Schreiben vom 15.10.2025, Rn. 6a).
-- **Pflichtangaben** nach §§ 14 Abs. 4, 14a UStG: Fehlen sie oder sind sie rechnerisch
-  widersprüchlich, ist die Rechnung nicht ordnungsmäßig (Rn. 35a), und der Empfänger hat Anspruch auf
-  eine berichtigte Rechnung. Welche Felder welche Pflichtangabe tragen, steht in den „Empfehlungen zu
-  Pflichtangaben in einer E-Rechnung, Teil I“ von KoSIT/FeRD (Stand 25.07.2025). Aufgenommen sind die
-  Prüfregeln zu Name und Anschrift, Steuernummer/USt-IdNr., Rechnungsnummer, Datum, Menge und
-  Bezeichnung, Entgelt, Steuersatz, Steuerbetrag und Befreiungshinweis (u. a. `BR-02`, `BR-06`,
-  `BR-CO-14`, `BR-CO-17`, `BR-S-*`, `BR-DE-16`).
+- **Pflichtangaben** nach §§ 14 Abs. 4, 14a UStG: Ein Geschäftsregelfehler (Rn. 6b) ist kein
+  Formatfehler und nur beachtlich, wenn er eine Pflichtangabe betrifft. Dann liegt ein Inhaltsfehler
+  vor, die Rechnung ist nicht ordnungsmäßig (Rn. 35a; bestätigt im BMF-Schreiben vom 15.10.2026,
+  Rn. 22 f.), und der Empfänger hat Anspruch auf eine berichtigte Rechnung. Welche Felder welche
+  Pflichtangabe tragen, steht in den „Empfehlungen zu Pflichtangaben in einer E-Rechnung, Teil I“ von
+  KoSIT/FeRD (Stand 25.07.2025), die die Finanzverwaltung empfiehlt (BMF 15.10.2026, Rn. 8 f.).
+  Aufgenommen sind die Prüfregeln zu Name und Anschrift, Steuernummer/USt-IdNr., Rechnungsnummer,
+  Datum, Menge und Bezeichnung, Leistungszeitraum, Entgelt, Steuersatz, Steuerbetrag und
+  Befreiungshinweis (u. a. `BR-02`, `BR-06`, `BR-CO-14`, `BR-CO-17`, `BR-S-*`, `BR-DE-16`), bei
+  ZUGFeRD EXTENDED auch die Regeln, die sie dort ersetzen (`BR-FXEXT-S-09b`, `BR-FXEXT-…-08b`).
 - **Nicht enthalten** sind Regeln ohne Bezug zu einer Pflichtangabe, z. B. Leitweg-ID (`BR-DE-15`),
   Zahlungsanweisungen (`BR-DE-1`), Kontaktangaben (`BR-DE-2`, `-5`, `-6`, `-7`), Codelisten (`BR-CL-…`)
-  und die Syntaxregeln `UBL-…`/`CII-…`. Sie sind umsatzsteuerlich unbeachtlich (Rn. 35a); ein
-  Zurückweisungsrecht bräuchte hier eine vertragliche Grundlage (z. B. vereinbartes Format XRechnung).
+  und Regeln, die eine zusätzliche Angabe beanstanden (z. B. `BR-O-02`: USt-IdNr. bei „nicht
+  steuerbar“). Sie sind umsatzsteuerlich unbeachtlich; ein Zurückweisungsrecht bräuchte hier eine
+  vertragliche Grundlage (z. B. vereinbartes Format XRechnung).
+- **Offen** sind die Syntaxregeln `UBL-…`, `CII-…` und `FX-SCH-A-…`: Ob ein als Fehler gemeldeter
+  Verstoß ein Formatfehler ist („technische Vorgaben“ der Syntax, Rn. 6a), lassen die BMF-Schreiben
+  offen. Die Standardliste führt sie nicht; wer vorsichtig einstufen will, nimmt sie als Muster auf
+  (z. B. `FX-SCH-A-*`, `CII-SR-*`, `UBL-SR-*`).
+- **Im Einzelfall prüfen**: `BR-CO-09` und `BR-AE-02` bis `-04` prüfen eine Pflichtangabe und eine
+  andere Angabe in einer Regel (z. B. die Kennung des Käufers, die bei inländischem § 13b UStG keine
+  Pflichtangabe ist). Sie stehen auf der Liste; die Begründung nennt den Fall ohne Inhaltsfehler.
+
+**Grenzen**: Die Prüfregeln erkennen nicht jeden Inhaltsfehler. Ein fehlender Leistungszeitpunkt
+(§ 14 Abs. 4 Nr. 6 UStG) wird nur als Hinweis gemeldet (`BR-DE-TMP-32`), Ort und Postleitzahl nur bei
+XRechnung, die Straße gar nicht. Angaben wie „Gutschrift“, ein falscher Steuersatz oder eine
+unzureichende Leistungsbeschreibung prüft keine Regel. „Konform“ und „tolerierbar“ heißen deshalb
+nicht „ordnungsmäßig“.
 
 Die Standardliste ist ein Vorschlag und **keine Rechtsberatung**. Die BMF-Schreiben nennen keine
 Regelcodes; die Zuordnung der Prüfregeln zu den Pflichtangaben stammt von dieser App. In der
 Übergangszeit nach § 27 Abs. 38 UStG darf der Rechnungssteller außerdem noch sonstige Rechnungen
-ausstellen (andere elektronische Formate nur mit Zustimmung des Empfängers).
+ausstellen (andere elektronische Formate nur mit Zustimmung des Empfängers): bis Ende 2026 jeder,
+bis Ende 2027 nur noch bei einem Vorjahresumsatz bis 800.000 €.
 
 ### Unterpositionen
 
