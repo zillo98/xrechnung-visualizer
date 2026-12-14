@@ -1165,8 +1165,8 @@
       profiles: new Set(), strings: new Map(), rulesAll: false,
       // Auswertung: Sortierung und angezeigte Zeilen je Tabelle, Trendfilter, Suche, Ordnerebene
       an: { dedup: true, sort: {}, limit: {}, trends: new Set(), firmQuery: "", depth: "1", tables: {} },
-      // Fehleranalyse: Schweregrade der Warnungstabelle, Heatmap mit Warnungen und Größe, Tendenzfilter
-      fe: { noteSev: new Set(["warning", "information"]), heatWarn: false, heatSize: 15, ruleTrend: null },
+      // Fehleranalyse: Schweregrade der Warnungstabelle, Heatmap mit Warnungen und Größe
+      fe: { noteSev: new Set(["warning", "information"]), heatWarn: false, heatSize: 15 },
     }, extra);
   }
 
@@ -2087,7 +2087,7 @@
       undated, noFirm };
   }
 
-  /* Tabellen: Spalten { h, title, r (rechtsbündig), cls, style(row), csvOnly (nur im CSV), html(row), csv(row), sort(row) }. Klick auf eine
+  /* Tabellen: Spalten { h, title, r (rechtsbündig), cls, style(row), csvOnly (nur im CSV), htmlOnly (nicht im CSV), html(row), csv(row), sort(row) }. Klick auf eine
      Überschrift sortiert, "weitere anzeigen" blendet je AN_LIMIT Zeilen mehr ein. Die zuletzt gezeichneten
      Zeilen (sortiert, gefiltert) stehen in b.an.tables für CSV-Export und Klicks. */
   function anSortRows(b, key, cols, rows, def) {
@@ -2365,7 +2365,8 @@
     }
     const tb = b.an.tables[key];
     if (!tb) return null;
-    const text = BOM + tb.cols.map((c) => csvText(c.h)).join(";") + "\r\n" + tb.rows.map((r) => tb.cols.map((c) => c.csv(r) ?? "").join(";")).join("\r\n") + "\r\n";
+    const cols = tb.cols.filter((c) => !c.htmlOnly);
+    const text = BOM + cols.map((c) => csvText(c.h)).join(";") + "\r\n" + tb.rows.map((r) => cols.map((c) => c.csv(r) ?? "").join(";")).join("\r\n") + "\r\n";
     return { name: stem + tb.name + ".csv", text };
   }
 
@@ -2381,8 +2382,10 @@
   // Firma, Regel oder Fehlergruppe in der Liste zeigen: Filter setzen, zur Liste
   function anShowInList(b, kind, r) {
     if (kind === "firms" || kind === "fmtfirms") b.view.firm = { kind: "Firma", label: r.name, nrs: r.nrs };
-    else if (kind === "reasons" || kind === "notes" || kind === "ruletime") b.view.rule = r.code;
+    else if (kind === "reasons" || kind === "notes") b.view.rule = r.code;
     else if (kind === "clusters") b.view.firm = { kind: "Fehlergruppe", label: r.codes.join(" + "), nrs: r.nrs };
+    else if (kind === "topics") b.view.firm = { kind: "Fehlerthema", label: r.name, nrs: r.nrs };
+    else if (kind === "dist") b.view.firm = { kind: "Fehlerregeln je Rechnung", label: r.label, nrs: r.nrs };
     else return;
     anGoList(b);
   }
@@ -2518,15 +2521,34 @@
   const ruleGroup = (code) => RULE_GROUPS.find((g) => g[3].test(code)) || ["other", "Sonstige", "Regeln ohne erkennbare Gruppe oder Meldungen ohne Code", null];
   const SEV_ORDER = { error: 0, warning: 1, information: 2 };
   const HEAT_SIZES = [10, 15, 25, 40];
-  const TREND_WIN = 3;   // Verlauf je Regel: die letzten 3 Monate gegen die Zeit davor
-  const RULE_TRENDS = {
-    up: ["steigend", "In den letzten 3 Monaten deutlich häufiger als davor"],
-    down: ["fallend", "In den letzten 3 Monaten deutlich seltener als davor"],
-    new: ["neu", "Erst in den letzten 3 Monaten aufgetreten"],
-    gone: ["verschwunden", "In den letzten 3 Monaten nicht mehr aufgetreten"],
-    flat: ["gleichbleibend", "Etwa gleich häufig"],
-    short: ["–", "Zu kurzer Zeitraum (weniger als 4 Monate)"],
+
+  /* Fachliches Thema einer Regel: nach dem ersten Rechnungsfeld (BT) oder der ersten Gruppe (BG) im Regeltext,
+     Bereiche nach EN 16931; ohne BT/BG nach der Regelgruppe. */
+  const FE_TOPICS = {
+    head: ["Kopfdaten und Referenzen", "Rechnungsnummer, -datum, -art, Währung, Leitweg-ID/Käuferreferenz, Bestell-, Vertrags- und Projektbezüge, Anhänge (BT-1 … BT-26, BT-122 … BT-125)"],
+    parties: ["Parteien und Adressen", "Verkäufer, Käufer, Zahlungsempfänger, Steuervertreter und Lieferung: Namen, Kennungen, USt-IdNr., Adressen, Kontakte (BT-27 … BT-80)"],
+    payment: ["Zahlungsangaben", "Fälligkeit, Zahlungsbedingungen, Zahlungsart, IBAN/BIC, Karte, Lastschrift (BT-9, BT-20, BT-81 … BT-91)"],
+    amounts: ["Beträge und Steuern", "Nachlässe und Zuschläge, Summen, Umsatzsteuer-Aufschlüsselung (BT-92 … BT-121)"],
+    lines: ["Rechnungspositionen", "Menge, Preis, Artikel und Steuer der Positionen (BT-126 … BT-165)"],
+    format: ["Format (Schema)", "Die Datei verletzt das XML-Schema"],
+    other: ["Sonstige", "Regeln ohne Bezug auf ein Rechnungsfeld (BT/BG) im Regeltext"],
   };
+  function ruleTopic(code, text) {
+    if (/^cvc-/i.test(code)) return "format";
+    const m = /\b(BT|BG)-(\d+)/i.exec(text || "");
+    if (m) {
+      const n = +m[2];
+      if (m[1].toUpperCase() === "BG") return n <= 3 || n === 24 ? "head" : n <= 15 ? "parties" : n <= 19 ? "payment" : n <= 23 ? "amounts" : "lines";
+      if (n === 9 || n === 20) return "payment";
+      return n <= 26 ? "head" : n <= 80 ? "parties" : n <= 91 ? "payment" : n <= 121 ? "amounts" : n <= 125 ? "head" : "lines";
+    }
+    const g = ruleGroup(code)[0];
+    return g === "vat" ? "amounts" : g === "schema" ? "format" : "other";
+  }
+  // Verteilung: verschiedene Fehlerregeln je Rechnung
+  const FE_BINS = [[0, 0, "keine Fehler"], [1, 1, "1 Regel"], [2, 3, "2–3 Regeln"], [4, 10, "4–10 Regeln"], [11, Infinity, "mehr als 10 Regeln"]];
+  const fmtDec = (x) => (x == null || !isFinite(x) ? "–" : x.toLocaleString("de-DE", { minimumFractionDigits: 1, maximumFractionDigits: 1 }));
+  const csvDec = (x) => (x == null || !isFinite(x) ? "" : x.toFixed(1).replace(".", ","));
 
   // XPath ohne Namensräume und Indizes: /…/SellerTradeParty/SpecifiedTaxRegistration/ID
   function normPath(p) {
@@ -2565,7 +2587,45 @@
       for (const c of s) ruleFiles.set(c, (ruleFiles.get(c) || 0) + 1);
     }
 
-    // 1. Regelgruppen (Fehler und Warnungen)
+    // Überblick: fehlerfrei, nur Warnungen, mit Fehlern; Verteilung nach Zahl der Fehlerregeln
+    const overview = { v: validated.length, np: checked.length - validated.length, clean: 0, warnOnly: 0, withErr: 0, rejected: 0,
+      ruleSum: 0, msgSum: 0, rules: ruleFiles.size, rejRules: [...ruleFiles.keys()].filter(isRejectCode).length };
+    const dist = FE_BINS.map(([lo, hi, label]) => ({ label, lo, hi, n: 0, rej: 0, nrs: new Set() }));
+    for (const it of validated) {
+      const n = errSets.get(it).size, rej = anCat(it) === "rej";
+      if (n) { overview.withErr++; overview.ruleSum += n; overview.msgSum += it.errors || n; if (rej) overview.rejected++; }
+      else if (it.warnings) overview.warnOnly++;
+      else overview.clean++;
+      const bin = dist.find((x) => n >= x.lo && n <= x.hi);
+      bin.n++;
+      bin.nrs.add(it.nr);
+      if (rej) bin.rej++;
+    }
+
+    // Fehler nach Thema (Fehler und Warnungen)
+    const topics = new Map();
+    for (const it of validated) {
+      const k = firmKey(it), seen = new Map();
+      for (const c of it.codes || []) {
+        const key = ruleTopic(c.code, label(c.code));
+        let r = topics.get(key);
+        if (!r) topics.set(key, r = { key, name: FE_TOPICS[key][0], tip: FE_TOPICS[key][1], codes: new Set(), errRules: new Map(),
+          errFiles: 0, rejFiles: 0, warnFiles: 0, firms: new Set(), nrs: new Set() });
+        r.codes.add(c.code);
+        const sv = seen.get(r) || seen.set(r, { err: false, warn: false, rej: false }).get(r);
+        if (c.severity === "error") {
+          sv.err = true;
+          r.errRules.set(c.code, (r.errRules.get(c.code) || 0) + 1);
+          if (isRejectCode(c.code)) sv.rej = true;
+        } else sv.warn = true;
+      }
+      for (const [r, sv] of seen) {
+        if (sv.err) { r.errFiles++; r.nrs.add(it.nr); if (sv.rej) r.rejFiles++; if (k) r.firms.add(k); }
+        if (sv.warn) r.warnFiles++;
+      }
+    }
+
+    // Regelgruppen (Fehler und Warnungen)
     const groups = new Map();
     for (const it of validated) {
       const k = firmKey(it), seen = new Map();   // Gruppe -> { err, warn, rej }
@@ -2584,7 +2644,7 @@
       }
     }
 
-    // 2. Warnungen und Hinweise (Hinweise nur aus den Meldungen)
+    // Warnungen und Hinweise (Hinweise nur aus den Meldungen)
     const notes = new Map();
     const addNote = (code, sev, lbl, it, k, n) => {
       const key = sev + "\u0000" + code;
@@ -2607,7 +2667,7 @@
       for (const [code, x] of infos) addNote(code, "information", x.lbl, it, k, x.n);
     }
 
-    // 3. Regel × Firma (Fehler, auf Wunsch mit Warnungen)
+    // Regel × Firma (Fehler, auf Wunsch mit Warnungen)
     const heatSev = b.fe.heatWarn ? (c) => true : (c) => c.severity === "error";
     const cell = new Map(), heatRule = new Map(), heatFirm = new Map(), firmChecked = new Map();
     for (const it of validated) {
@@ -2628,7 +2688,7 @@
       rules: [...heatRule].sort((x, y) => y[1] - x[1] || COLL.compare(x[0], y[0])).map(([c]) => c),
       firms: [...heatFirm].sort((x, y) => y[1] - x[1] || COLL.compare(firmName(x[0]), firmName(y[0]))).map(([k]) => k) };
 
-    // 4. Gemeinsame Fehler: Paare und Gruppen (Übereinstimmung = gemeinsam / mindestens eine der beiden)
+    // Gemeinsame Fehler: Paare und Gruppen (Übereinstimmung = gemeinsam / mindestens eine der beiden)
     const pairN = new Map();
     for (const s of errSets.values()) {
       const cs = [...s].sort();
@@ -2671,42 +2731,7 @@
       return { codes: cs, allN, anyN, share: allN / anyN, firms, nrs, rej: cs.filter(isRejectCode).length };
     });
 
-    // 5. Verlauf je Regel: Rechnungen mit dem Fehler je Monat
-    const monthN = new Map(), ruleMonth = new Map();
-    for (const [it, s] of errSets) {
-      const d = normDate(it.issueDate);
-      if (!d) continue;
-      const ym = d.slice(0, 7);
-      monthN.set(ym, (monthN.get(ym) || 0) + 1);
-      for (const c of s) {
-        const m = ruleMonth.get(c) || ruleMonth.set(c, new Map()).get(c);
-        m.set(ym, (m.get(ym) || 0) + 1);
-      }
-    }
-    let months = [...monthN.keys()].sort();
-    if (months.length > 1) {   // lückenlos, höchstens 20 Jahre
-      const [y0, m0] = months[0].split("-").map(Number), [y1, m1] = months[months.length - 1].split("-").map(Number);
-      const span = (y1 - y0) * 12 + (m1 - m0) + 1;
-      if (span <= 240) months = Array.from({ length: span }, (_, i) => `${y0 + Math.floor((m0 - 1 + i) / 12)}-${String(((m0 - 1 + i) % 12) + 1).padStart(2, "0")}`);
-    }
-    const win = months.slice(-TREND_WIN), prev = months.slice(0, -TREND_WIN);
-    const sumOf = (m, ms) => ms.reduce((s, ym) => s + (m.get(ym) || 0), 0);
-    const nOf = (ms) => ms.reduce((s, ym) => s + (monthN.get(ym) || 0), 0);
-    const nWin = nOf(win), nPrev = nOf(prev);
-    const ruleTime = [...ruleMonth].map(([code, m]) => {
-      const total = sumOf(m, months), inWin = sumOf(m, win), inPrev = sumOf(m, prev);
-      const sw = nWin ? inWin / nWin : 0, sp = nPrev ? inPrev / nPrev : 0;
-      let trend = "flat";
-      if (months.length < TREND_WIN + 1 || !nWin || !nPrev) trend = "short";
-      else if (!inPrev && inWin) trend = "new";
-      else if (inPrev && !inWin) trend = "gone";
-      else if (sw >= sp + 0.05 && sw >= sp * 1.5) trend = "up";
-      else if (sw <= sp - 0.05 && sw <= sp / 1.5) trend = "down";
-      const seen = months.filter((ym) => m.get(ym));
-      return { code, label: label(code), m, total, sw, sp, trend, first: seen[0], last: seen[seen.length - 1] };
-    });
-
-    // 6. Nach Prüfszenario
+    // Nach Prüfszenario
     const scen = new Map();
     for (const it of checked) {
       const key = it.scenario || (it.cls === "warn" ? "(kein Prüfszenario)" : "(unbekannt)");
@@ -2720,7 +2745,7 @@
       if (s?.size) { r.withErr++; for (const c of s) r.rules.set(c, (r.rules.get(c) || 0) + 1); }
     }
 
-    // 7. Fehlerstellen (nur mit Meldungen)
+    // Fehlerstellen (nur mit Meldungen)
     const paths = new Map();
     for (const it of validated) {
       if (!it.msgs) continue;
@@ -2742,7 +2767,7 @@
     }
 
     return { all, list, dupSkipped, checked, validated, withMsgs, groups: [...groups.values()], notes: [...notes.values()],
-      heat, pairs, clusters, months, ruleTime, nWin, nPrev, scen: [...scen.values()], paths: [...paths.values()] };
+      heat, pairs, clusters, overview, dist, topics: [...topics.values()], scen: [...scen.values()], paths: [...paths.values()] };
   }
 
   const topRules = (m, n = 5) => [...m].sort((x, y) => y[1] - x[1] || COLL.compare(x[0], y[0])).slice(0, n).map(([c, k]) => `${c} (${k})`).join(", ");
@@ -2771,7 +2796,69 @@
       ? ` <b>Nur ${fmtInt(d.withMsgs)} von ${fmtInt(d.checked.length)} Rechnungen haben Meldungen</b> (nach einem Import ohne „…-meldungen.json“ fehlen sie).` : "";
     const html = [];
 
-    // 1. Regelgruppen
+    // Überblick
+    const o = d.overview, pv = (n) => fmtPct(o.v ? n / o.v : null);
+    const tile = (cls, l, val, sub, tip) => `<div class="an-tile ${cls}" title="${esc(tip)}"><div class="an-tile-l">${esc(l)}</div><div class="an-tile-v">${val}</div><div class="an-tile-s">${sub}</div></div>`;
+    const tiles = [
+      tile("", "Geprüfte Rechnungen", fmtInt(o.v), o.np ? `dazu ${fmtInt(o.np)} nicht geprüft` : "mit Regelprüfung", "Rechnungen, die gegen die Regeln geprüft wurden; Bezugsgröße der Anteile"),
+      tile("acc", "Fehlerfrei", fmtInt(o.clean), `${pv(o.clean)} · ohne Warnungen`, "Keine Fehler und keine Warnungen (Hinweise zählen nicht)"),
+      tile("np", "Nur Warnungen", fmtInt(o.warnOnly), pv(o.warnOnly), "Keine Fehler, aber mindestens eine Warnung"),
+      tile("rej", "Mit Fehlern", fmtInt(o.withErr), `${pv(o.withErr)} · davon ${fmtInt(o.rejected)} abgelehnt`, "Mindestens ein Fehler; abgelehnt = mindestens ein Zurückweisungsgrund, der Rest ist tolerierbar"),
+      tile("", "Ø Fehlerregeln", fmtDec(o.withErr ? o.ruleSum / o.withErr : null), `je Rechnung mit Fehlern · Ø ${fmtDec(o.withErr ? o.msgSum / o.withErr : null)} Meldungen`, "Verschiedene verletzte Regeln je Rechnung mit Fehlern; eine Regel kann mehrfach gemeldet werden"),
+      tile("", "Verletzte Regeln", fmtInt(o.rules), `davon ${fmtInt(o.rejRules)} zur Ablehnung`, "Verschiedene Regeln mit mindestens einem Fehler; „zur Ablehnung“ = auf der Liste der Zurückweisungsgründe"),
+    ].join("");
+    const kv = [["Geprüfte Rechnungen", o.v, null], ["Nicht geprüft", o.np, null], ["Fehlerfrei", o.clean, o.clean / o.v], ["Nur Warnungen", o.warnOnly, o.warnOnly / o.v],
+      ["Mit Fehlern", o.withErr, o.withErr / o.v], ["davon abgelehnt", o.rejected, o.rejected / o.v], ["davon nur tolerierbare Fehler", o.withErr - o.rejected, (o.withErr - o.rejected) / o.v],
+      ["Ø Fehlerregeln je Rechnung mit Fehlern", o.withErr ? o.ruleSum / o.withErr : null, null, true], ["Ø Fehlermeldungen je Rechnung mit Fehlern", o.withErr ? o.msgSum / o.withErr : null, null, true],
+      ["Verletzte Regeln", o.rules, null], ["davon Zurückweisungsgründe", o.rejRules, null]];
+    b.an.tables.feover = { name: "fehler-ueberblick", rows: kv, cols: [
+      { h: "Kennzahl", csv: (r) => csvText(r[0]) },
+      { h: "Wert", csv: (r) => (r[3] ? csvDec(r[1]) : r[1]) },
+      { h: "Anteil an geprüften", csv: (r) => (r[2] == null ? "" : csvPct(r[2])) }] };
+    const maxBin = Math.max(1, ...d.dist.map((r) => r.n));
+    // Balken nach Zurückweisungsgründen: abzulehnen, nur tolerierbare Fehler, ohne Fehler
+    const segs = (rej, tol, ok, total) => [["rej", rej, "abzulehnen"], ["tol", tol, "nur tolerierbare Fehler"], ["ok", ok, "ohne Fehler"]]
+      .filter(([, n]) => n).map(([k, n, l]) => `<span class="fe-seg ${k}" style="flex-grow:${n}" title="${esc(`${l}: ${fmtInt(n)} (${fmtPct(total ? n / total : null)})`)}"></span>`).join("");
+    const tolN = o.withErr - o.rejected, okN = o.clean + o.warnOnly;
+    const legend = [["rej", "abzulehnen", o.rejected], ["tol", "nur tolerierbare Fehler", tolN], ["ok", "ohne Fehler", okN]]
+      .map(([k, l, n]) => `<span class="an-leg"><span class="an-sw fe-${k}"></span>${l} <b>${fmtInt(n)}</b> (${fmtPct(o.v ? n / o.v : null)})</span>`).join("");
+    const rejBar = `<h4 class="an-sub">Ergebnis nach den Zurückweisungsgründen</h4><div class="an-legend">${legend}</div>
+      <div class="fe-stack fe-stack-total" role="img" aria-label="${esc(`${fmtInt(o.rejected)} abzulehnen, ${fmtInt(tolN)} nur tolerierbare Fehler, ${fmtInt(okN)} ohne Fehler`)}">${segs(o.rejected, tolN, okN, o.v)}</div>`;
+    html.push(anCard("Überblick", csvBtn("feover", "CSV Kennzahlen") + csvBtn("dist", "CSV Verteilung"),
+      `<div class="an-tiles">${tiles}</div>${rejBar}<h4 class="an-sub">Verschiedene Fehlerregeln je Rechnung</h4>` + anTable(b, "dist", [
+        { h: "Fehlerregeln", html: (r) => esc(r.label), csv: (r) => csvText(r.label), sort: (r) => r.lo },
+        intCol("Rechnungen", "n"),
+        pctCol("Anteil", (r) => (o.v ? r.n / o.v : null), "Anteil an den geprüften Rechnungen"),
+        { h: "", cls: "fe-bar-cell", htmlOnly: true, sort: (r) => r.n, html: (r) => (r.n
+          ? `<span class="fe-stack" style="width:${((r.n / maxBin) * 100).toFixed(1)}%">${r.lo ? segs(r.rej, r.n - r.rej, 0, r.n) : segs(0, 0, r.n, r.n)}</span>` : "") },
+        intCol("davon abzulehnen", "rej", "Mit mindestens einem Fehler aus der Liste der Zurückweisungsgründe"),
+        { h: "nur tolerierbar", r: true, title: "Fehler vorhanden, aber keiner davon ist Zurückweisungsgrund",
+          html: (r) => fmtInt(r.lo ? r.n - r.rej : 0), csv: (r) => (r.lo ? r.n - r.rej : 0), sort: (r) => (r.lo ? r.n - r.rej : 0) },
+      ], d.dist, { sort: { i: 0, dir: 1 }, click: true, file: "fehler-verteilung",
+        rowTitle: () => "Klick zeigt diese Rechnungen in der Liste" }),
+      `Bezugsgröße sind die ${fmtInt(o.v)} Rechnungen mit Regelprüfung. Gezählt werden verschiedene Regeln je Rechnung: ein falscher
+       Steuerbetrag verletzt oft BR-CO-14, BR-CO-17 und BR-S-09 zugleich und zählt dann als 3 Regeln. Warnungen und Hinweise zählen hier nicht als Fehler.
+       Rot sind Rechnungen mit mindestens einem Fehler aus der Liste der Zurückweisungsgründe, gelb Rechnungen, deren Fehler alle tolerierbar
+       sind; ändert sich die Liste, ändern sich die Balken mit.`));
+
+    // Fehler nach Thema
+    html.push(anCard("Fehler nach Thema", csvBtn("topics"), anTable(b, "topics", [
+      { h: "Thema", html: (r) => `<span title="${esc(r.tip)}">${esc(r.name)}</span>`, csv: (r) => csvText(r.name), sort: (r) => r.name },
+      { h: "Regeln", r: true, title: "Verschiedene Regeln dieses Themas mit Fehler oder Warnung", html: (r) => `<span title="${esc([...r.codes].sort(COLL.compare).join(", "))}">${fmtInt(r.codes.size)}</span>`,
+        csv: (r) => r.codes.size, sort: (r) => r.codes.size },
+      intCol("Rechnungen mit Fehler", "errFiles"),
+      pctCol("Anteil", (r) => (v ? r.errFiles / v : null), "Anteil an den geprüften Rechnungen"),
+      intCol("davon Zurückweisungsgrund", "rejFiles", "Mindestens ein Fehler des Themas steht auf der Liste der Zurückweisungsgründe"),
+      intCol("Rechnungen mit Warnung", "warnFiles"),
+      setCol("Firmen", "firms", "Firmen mit Fehlern in diesem Thema"),
+      { h: "Häufigste Fehler", cls: "fe-codes", html: (r) => esc(topRules(r.errRules, 4) || "–"), csv: (r) => csvText(topRules(r.errRules, 50)), sort: (r) => topRules(r.errRules, 1) },
+    ], d.topics, { sort: { i: 2, dir: -1 }, click: true, file: "fehler-themen", empty: "Keine Fehler oder Warnungen.",
+      rowTitle: () => "Klick zeigt die Rechnungen mit Fehlern in diesem Thema in der Liste" }),
+    `Fachliche Sicht auf die Fehler: Jede Regel wird dem Bereich der Rechnung zugeordnet, den ihr Text zuerst nennt (Rechnungsfeld BT
+     oder Gruppe BG nach EN 16931), z. B. BR-CO-14 „Invoice total VAT amount (BT-110)“ → Beträge und Steuern. Der Tooltip beim Thema
+     nennt die Felder, bei „Regeln“ die Codes.`));
+
+    // Regelgruppen
     html.push(anCard("Fehler nach Regelgruppe", csvBtn("groups"), anTable(b, "groups", [
       { h: "Regelgruppe", html: (r) => `<span title="${esc(r.tip)}">${esc(r.name)}</span>`, csv: (r) => csvText(r.name), sort: (r) => r.name },
       { h: "Regeln", r: true, title: "Verschiedene Regeln dieser Gruppe mit Fehler oder Warnung", html: (r) => `<span title="${esc([...r.rules].sort(COLL.compare).join(", "))}">${fmtInt(r.rules.size)}</span>`,
@@ -2788,7 +2875,7 @@
     `Herkunft der Regeln: Schemafehler kommen aus der XSD-Prüfung, alle anderen aus den Schematron-Regeln. Bezugsgröße sind die
      ${fmtInt(v)} Rechnungen mit Regelprüfung. Der Tooltip bei „Regeln“ nennt die Codes.`));
 
-    // 2. Warnungen und Hinweise
+    // Warnungen und Hinweise
     const sevs = b.fe.noteSev;
     const notes = d.notes.filter((r) => sevs.has(r.sev));
     const chip = (s, l) => `<button class="btn small${sevs.has(s) ? " active" : ""}" data-fe-sev="${s}">${l} <span class="an-chip-n">${fmtInt(d.notes.filter((r) => r.sev === s).length)}</span></button>`;
@@ -2803,12 +2890,12 @@
       `Warnungen und Hinweise machen eine Rechnung nie „nicht konform“, zeigen aber, was Lieferanten verbessern könnten.
        Hinweise stehen nur in den Meldungen.${msgNote}`));
 
-    // 3. Regel × Firma
+    // Regel × Firma
     html.push(anCard("Regel × Firma", csvBtn("heat"), heatHtml(b, d.heat),
       `Je Zelle die Zahl der Rechnungen der Firma mit dieser Regel; je dunkler, desto mehr. Zeilen: die Firmen mit den meisten betroffenen Rechnungen,
        Spalten: die häufigsten Regeln. Klick auf eine Zelle zeigt die Rechnungen in der Liste. Das CSV enthält alle Firmen und Regeln.`));
 
-    // 4. Gemeinsame Fehler
+    // Gemeinsame Fehler
     html.push(anCard("Fehler, die zusammen auftreten", csvBtn("clusters", "CSV Gruppen") + csvBtn("pairs", "CSV Paare"),
       `<h4 class="an-sub">Gruppen</h4>` + anTable(b, "clusters", [
         { h: "Regeln", cls: "fe-codes", html: (r) => r.codes.map((c) => `<span title="${esc(b.rules.get(c)?.label || "")}">${codeBadge(c)}</span>`).join(" "),
@@ -2831,31 +2918,7 @@
        <b>Gruppen</b> verbinden Regeln, deren Paare zu mindestens 80 % übereinstimmen; <b>Paare</b> zeigt alle Fehlerpaare, die in mindestens
        zwei Rechnungen gemeinsam vorkommen. Gezählt werden nur Fehler, keine Warnungen.`));
 
-    // 5. Verlauf je Regel
-    const mcols = d.months.map((ym) => ({ h: fmtMonth(ym).replace("/20", "/"), title: fmtMonth(ym), r: true,
-      html: (r) => (r.m.get(ym) ? fmtInt(r.m.get(ym)) : ""), csv: (r) => r.m.get(ym) || 0, sort: (r) => r.m.get(ym) || 0,
-      style: (r) => heatStyle(r.m.get(ym) || 0, Math.max(...r.m.values())) }));
-    const rtFilter = b.fe.ruleTrend;
-    const rtRows = d.ruleTime.filter((r) => !rtFilter || r.trend === rtFilter);
-    const rtChips = Object.entries(RULE_TRENDS).filter(([k]) => k !== "short").map(([k, [l, tip]]) =>
-      `<button class="btn small an-chip${rtFilter === k ? " active" : ""}" data-fe-rt="${k}" title="${esc(tip)}">${esc(l)} <span class="an-chip-n">${fmtInt(d.ruleTime.filter((r) => r.trend === k).length)}</span></button>`).join("");
-    html.push(anCard("Verlauf je Regel", csvBtn("ruletime"),
-      d.months.length ? `<div class="an-toolbar"><div class="an-chips">${rtChips}</div></div>` + anTable(b, "ruletime", [
-        { h: "Regel", html: (r) => `<span title="${esc(r.label)}">${codeBadge(r.code)}</span>`, csv: (r) => csvText(r.code), sort: (r) => r.code },
-        { h: "Tendenz", html: (r) => `<span class="fe-rt ${r.trend}" title="${esc(RULE_TRENDS[r.trend][1])}">${esc(RULE_TRENDS[r.trend][0])}</span>`,
-          csv: (r) => csvText(RULE_TRENDS[r.trend][0]), sort: (r) => ["up", "new", "flat", "down", "gone", "short"].indexOf(r.trend) },
-        pctCol(`Anteil davor`, (r) => (d.nPrev ? r.sp : null), "Anteil der geprüften Rechnungen mit diesem Fehler vor den letzten 3 Monaten"),
-        pctCol(`Anteil letzte ${TREND_WIN} Mon.`, (r) => (d.nWin ? r.sw : null), "Anteil der geprüften Rechnungen mit diesem Fehler in den letzten 3 Monaten"),
-        intCol("Gesamt", "total"),
-        ...mcols,
-        { h: "Meldung", csvOnly: true, csv: (r) => csvText(r.label), html: () => "", sort: () => null },
-      ], rtRows, { sort: { i: 4, dir: -1 }, click: true, file: "fehler-verlauf", empty: "Keine Regel mit dieser Tendenz.",
-        rowTitle: () => "Klick zeigt die Rechnungen mit diesem Fehler in der Liste" }) : `<div class="b-wait">Keine Rechnung mit Rechnungsdatum.</div>`,
-      `Rechnungen mit dem Fehler je Monat nach Rechnungsdatum. <b>Tendenz</b> vergleicht den Anteil der Rechnungen mit dem Fehler in den letzten
-       ${TREND_WIN} Monaten mit der Zeit davor: „steigend“ bzw. „fallend“ ab 5 Prozentpunkten und dem 1,5-Fachen; „neu“ und „verschwunden“,
-       wenn der Fehler nur in einem der beiden Zeiträume vorkommt.`));
-
-    // 6. Nach Prüfszenario
+    // Nach Prüfszenario
     html.push(anCard("Nach Prüfszenario", csvBtn("scen"), anTable(b, "scen", [
       { h: "Prüfszenario", html: (r) => esc(r.name), csv: (r) => csvText(r.name), sort: (r) => r.name },
       intCol("Rechnungen", "n"), intCol("mit Fehlern", "withErr"),
@@ -2870,7 +2933,7 @@
     `Welcher Validator welche Rechnung geprüft hat: XRechnung und EN 16931 mit der KoSIT-Konfiguration, ZUGFeRD/Factur-X EXTENDED und BASIC
      mit den FeRD-Regeln. „(kein Prüfszenario)“ sind nicht geprüfte Rechnungen, z. B. ZUGFeRD MINIMUM.`));
 
-    // 7. Fehlerstellen
+    // Fehlerstellen
     const pathEl = (p) => p.split("/").slice(-3).join(" / ");
     html.push(anCard("Fehlerstellen", csvBtn("paths"), anTable(b, "paths", [
       { h: "Element", html: (r) => `<span class="fe-path" title="${esc(r.path)}">${esc(pathEl(r.path))}</span>`, csv: (r) => csvText(pathEl(r.path)), sort: (r) => pathEl(r.path) },
@@ -2934,13 +2997,6 @@
       if (sev) {
         const s = b.fe.noteSev, k = sev.dataset.feSev;
         if (s.has(k) && s.size > 1) s.delete(k); else s.add(k);
-        renderErrors(b);
-        return;
-      }
-      const rt = e.target.closest("[data-fe-rt]");
-      if (rt) {
-        b.fe.ruleTrend = b.fe.ruleTrend === rt.dataset.feRt ? null : rt.dataset.feRt;
-        b.an.limit.ruletime = AN_LIMIT;
         renderErrors(b);
         return;
       }
