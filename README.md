@@ -17,8 +17,8 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
   je Firma mit Trend (verbessert, verschlechtert …), Zeitverlauf je Monat, Zurückweisungsgründe im
   Vergleich, nach Format/Profil, je Käufer, Stand der Umstellung; jede Tabelle als CSV
   (siehe [unten](#auswertung))
-- **Fehleranalyse** der Stapelprüfung: Fehler nach Regelgruppe, Warnungen und Hinweise, Regel × Firma
-  (Heatmap), Fehler, die zusammen auftreten, Verlauf je Regel, nach Prüfszenario, Fehlerstellen (XPath);
+- **Fehleranalyse** der Stapelprüfung: Überblick, Fehler nach Thema und nach Regelgruppe, Warnungen und
+  Hinweise, Regel × Firma (Heatmap), Fehler, die zusammen auftreten, nach Prüfszenario, Fehlerstellen (XPath);
   jede Tabelle als CSV (siehe [unten](#fehleranalyse))
 - **ZUGFeRD-/Factur-X-PDFs**: die eingebettete Rechnungs-XML wird aus dem PDF/A-3-Container
   gelesen und wie eine XML-Rechnung geprüft und dargestellt
@@ -216,6 +216,16 @@ Bezugsgröße sind die Rechnungen mit Regelprüfung. Regelcodes, Schweregrad und
 und Fehlerstellen gibt es nur, wenn die Meldungen vorliegen (in diesem Browser geprüft oder `…-meldungen.json`
 importiert), sonst sagt die Seite das.
 
+- **Überblick**: Kacheln mit den geprüften Rechnungen, davon fehlerfrei (ohne Fehler und Warnungen), nur mit
+  Warnungen, mit Fehlern (davon abgelehnt), Ø verschiedene Fehlerregeln und Meldungen je Rechnung mit Fehlern,
+  Zahl der verletzten Regeln (davon Zurückweisungsgründe). Ein Balken teilt die geprüften Rechnungen nach der Liste
+  der Zurückweisungsgründe: abzulehnen (rot), nur tolerierbare Fehler (gelb), ohne Fehler (grün). Dazu die Verteilung der Rechnungen nach der Zahl
+  verschiedener Fehlerregeln (keine, 1, 2–3, 4–10, mehr als 10), ebenso rot/gelb geteilt; Klick auf eine Zeile zeigt die Rechnungen.
+- **Fehler nach Thema**: fachliche Sicht. Jede Regel gehört zu dem Bereich, den ihr Text zuerst nennt (Feld BT oder
+  Gruppe BG nach EN 16931): Kopfdaten und Referenzen (BT-1 … BT-26, BT-122 … BT-125), Parteien und Adressen
+  (BT-27 … BT-80), Zahlungsangaben (BT-9, BT-20, BT-81 … BT-91), Beträge und Steuern (BT-92 … BT-121),
+  Rechnungspositionen (ab BT-126), Format (Schema); ohne BT/BG nach der Regelgruppe (USt-Kategorien → Beträge
+  und Steuern), sonst „Sonstige“. Klick auf ein Thema zeigt die Rechnungen mit Fehlern darin.
 - **Fehler nach Regelgruppe**: Schema (XSD, `cvc-…`), ZUGFeRD/Factur-X (FeRD, `BR-FX…`, `FX-…`), XRechnung national
   (`BR-DE-…`), Berechnungen und Bedingungen (`BR-CO-…`), Codelisten (`BR-CL-…`), Umsatzsteuer-Kategorien (`BR-S-…`,
   `BR-Z-…`, `BR-AE-…` …), EN-16931-Kernregeln (`BR-01` …, `BR-DEC-…`), Syntaxregeln (`CII-…`, `UBL-…`), Peppol. Je
@@ -229,23 +239,19 @@ importiert), sonst sagt die Seite das.
   mit „B bei A“, „A bei B“ und Übereinstimmung (gemeinsam / mindestens einer der beiden). *Gruppen* verbinden Regeln,
   deren Paare zu mindestens 80 % übereinstimmen, z. B. BR-CO-14 + BR-CO-17 + BR-S-09 bei falschem Steuerbetrag: eine
   Ursache, mehrere Meldungen. Klick auf eine Gruppe zeigt die Rechnungen mit allen Regeln der Gruppe.
-- **Verlauf je Regel**: Rechnungen mit dem Fehler je Monat (Rechnungsdatum), dazu die **Tendenz**: Anteil der
-  Rechnungen mit dem Fehler in den letzten 3 Monaten gegen die Zeit davor. „steigend“/„fallend“ ab 5 Prozentpunkten
-  Unterschied und dem 1,5-Fachen, „neu“/„verschwunden“, wenn der Fehler nur in einem der Zeiträume vorkommt; bei
-  weniger als 4 Monaten keine Tendenz.
 - **Nach Prüfszenario**: Rechnungen, Fehlerquote, angenommen/abgelehnt, Ø Fehler und Warnungen und die häufigsten
   Fehler je Validator-Szenario (XRechnung, EN 16931, FeRD EXTENDED/BASIC, kein Prüfszenario).
 - **Fehlerstellen**: die Elemente, an denen Fehler und Warnungen gemeldet werden, aus dem XPath des Prüfberichts ohne
   Namensräume und Positionen (alle Rechnungspositionen fallen zusammen). Schemafehler nennen nur Zeile und Spalte.
 - **Export**: jede Tabelle als CSV, Dateinamen `pruefung-<Start des Laufs>-auswertung-<tabelle>.csv`
-  (`fehler-regelgruppen`, `warnungen-hinweise`, `regel-firma`, `fehler-gruppen`, `fehler-paare`, `fehler-verlauf`,
-  `fehler-szenarien`, `fehlerstellen`).
+  (`fehler-ueberblick`, `fehler-verteilung`, `fehler-themen`, `fehler-regelgruppen`, `warnungen-hinweise`,
+  `regel-firma`, `fehler-gruppen`, `fehler-paare`, `fehler-szenarien`, `fehlerstellen`).
 
-**Demo-Daten**: `samples/demo/` enthält 100 erfundene Rechnungen von zehn Lieferanten über 2026 (XRechnung
-CII, dazu EN 16931, ZUGFeRD MINIMUM, Duplikate und reine PDFs), mit gezielt eingebauten Fehlern, sodass jeder
-Trend vorkommt. Den Ordner auf die Startseite ziehen, dann **Auswertung**. Erzeugt mit
-`python tools/make_demo.py` (Python 3.10+, ohne weitere Pakete; jeder Lauf ergibt dieselben Dateien), dort
-steht auch, welcher Lieferant welche Geschichte hat.
+**Demo-Daten**: `python tools/make_demo.py` (Python 3.10+, ohne weitere Pakete) erzeugt in `samples/demo/` 100
+erfundene Rechnungen von zehn Lieferanten über 2026 (XRechnung CII, dazu EN 16931, ZUGFeRD MINIMUM, Duplikate und
+reine PDFs), mit gezielt eingebauten Fehlern, sodass jeder Trend vorkommt; jeder Lauf ergibt dieselben Dateien. Den
+Ordner auf die Startseite ziehen, dann **Auswertung** oder **Fehleranalyse**. Im Skript steht, welcher Lieferant
+welche Geschichte hat. Der Ordner ist nicht im Repository (`.gitignore`).
 
 ### Zurückweisungsgründe
 
