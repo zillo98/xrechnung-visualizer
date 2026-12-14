@@ -25,6 +25,7 @@
     batchDoc: $("#batch-doc"), bdStatus: $("#bd-status"), bdKv: $("#bd-kv"), bdMsgs: $("#bd-msgs"), bdCount: $("#bd-count"),
     dzBatch: $("#dz-batch"), importInput: $("#import-input"), attachInput: $("#attach-input"), btnImport: $("#btn-import"),
     rejectView: $("#reject-view"), rejectBody: $("#rj-table tbody"), rejectCount: $("#btn-reject-count"),
+    analysisView: $("#analysis-view"),
   };
 
   // batch: laufende/letzte Stapelprüfung (null = keine Liste); item: geöffnete Zeile der Liste
@@ -1025,7 +1026,8 @@
 
   /* ----------------------------- Ansichten ------------------------------ */
 
-  // Adressen: "" Start, #/rechnung Einzelprüfung, #/liste Stapelliste, #/liste/<Nr.> Zeile der Liste.
+  // Adressen: "" Start, #/rechnung Einzelprüfung, #/liste Stapelliste, #/liste/<Nr.> Zeile der Liste,
+  // #/auswertung Auswertung der Stapelliste, #/zurueckweisung Zurückweisungsgründe.
   // So funktionieren Zurück/Vor des Browsers, und die Liste ist eine eigene Seite.
   function showView(name) {
     el.dropzone.hidden = name !== "start";
@@ -1033,6 +1035,7 @@
     el.batchDoc.hidden = name !== "doc";
     el.result.hidden = name !== "result";
     el.rejectView.hidden = name !== "reject";
+    el.analysisView.hidden = name !== "analysis";
   }
 
   function go(hash) {
@@ -1047,6 +1050,7 @@
     const m = /^#\/liste\/(\d+)$/.exec(h);
     if (m && b) { openItem(b, Number(m[1])); return; }
     if (h === "#/liste" && b) { showBatch(); return; }
+    if (h === "#/auswertung" && b) { showAnalysis(); return; }
     if (h === "#/rechnung" && state.res && !state.item) { showView("result"); return; }
     if (h === "#/zurueckweisung") { showReject(); return; }
     // unbekannte Adresse oder Zustand verloren (z. B. nach dem Neuladen): Startseite
@@ -1150,12 +1154,15 @@
       run: new Date().toISOString(), skipped: 0, imported: false,
       cancelled: false, running: false, startedAt: performance.now(), tookMs: null,
       // results: angehakte Ergebnisse (leer = alle), cols: Spaltenfilter
-      view: { results: new Set(), rule: null, query: "", sort: null, cols: {}, page: 0, pageSize: 100 },
+      // firm: { label, nrs } aus der Auswertung (Klick auf eine Firma)
+      view: { results: new Set(), rule: null, firm: null, query: "", sort: null, cols: {}, page: 0, pageSize: 100 },
       filterFn: null, order: null, visible: null, dirty: true, rowMap: new Map(), scrollY: 0,
       counts: { done: 0, ok: 0, err: 0, tol: 0, warn: 0, none: 0, fail: 0, dup: 0 },
       dupGroups: new Map(),  // Nummer + USt-IdNr. bzw. Name des Verkäufers -> Gruppe gleicher Rechnungen
       rules: new Map(),      // Regel -> { code, severity, label, files, count, sellers }
       profiles: new Set(), strings: new Map(), rulesAll: false,
+      // Auswertung: Sortierung und angezeigte Zeilen je Tabelle, Trendfilter, Suche, Ordnerebene
+      an: { dedup: true, sort: {}, limit: {}, trends: new Set(), firmQuery: "", depth: "1", tables: {} },
     }, extra);
   }
 
@@ -1191,6 +1198,7 @@
     if (b.view.sort) sortBatch(b);
     b.dirty = true;
     if (!el.batch.hidden) renderBatch(b);
+    if (!el.analysisView.hidden) renderAnalysis(b);
   }
 
   // Eine Datei prüfen (Server-Modus "batch": ohne Darstellung und Quelltext). Aufbewahrt werden
@@ -1305,6 +1313,7 @@
     if (b) {
       reclassifyBatch(b);
       if (!el.batch.hidden) { renderTable(b); renderSummary(b); renderRules(b); }
+      if (!el.analysisView.hidden) renderAnalysis(b);
       if (!el.batchDoc.hidden && state.item) renderBatchDoc(b, state.item);
     }
     if (el.rejectView.hidden || keepTable) renderRejectHead(); else renderReject();
@@ -1321,7 +1330,14 @@
     renderTimer = setTimeout(() => {
       renderTimer = 0;
       const b = state.batch;
-      if (!b || el.batch.hidden) return;
+      if (!b) return;
+      // Auswertung während der Prüfung höchstens alle 2 s neu rechnen (Klicks sollen nicht ins Leere gehen)
+      if (!el.analysisView.hidden) {
+        if (performance.now() - (b.an.lastRender || 0) > 2000 || !b.running) renderAnalysis(b);
+        else scheduleRender();
+        return;
+      }
+      if (el.batch.hidden) return;
       if (b.dirty) renderTable(b);
       renderSummary(b);
       renderRules(b);
@@ -1397,6 +1413,7 @@
         || (r.has("dup") && isDup(it)));
     }
     if (v.rule) tests.push((it) => !!it.codes?.some((x) => x.code === v.rule));
+    if (v.firm) tests.push((it) => v.firm.nrs.has(it.nr));
     if (v.query) tests.push((it) => lc([it.path, it.number, it.seller, it.sellerVat, it.buyer].filter(Boolean).join(" ")).includes(v.query));
     const nr = parseRange(c.nr);
     if (nr) tests.push((it) => it.nr >= nr[0] && it.nr <= nr[1]);
@@ -1506,6 +1523,9 @@
     const chip = $("#batch-rule-chip");
     chip.hidden = !v.rule;
     if (v.rule) chip.innerHTML = `Regel <b>${esc(v.rule)}</b> <button class="b-chip-x" title="Regelfilter aufheben">✕</button>`;
+    const fchip = $("#batch-firm-chip");
+    fchip.hidden = !v.firm;
+    if (v.firm) fchip.innerHTML = `Firma <b>${esc(v.firm.label)}</b> <button class="b-chip-x" title="Firmenfilter aufheben">✕</button>`;
     $("#batch-clear").hidden = !b.filterFn;
     renderPagers(b, pages);
   }
@@ -1677,7 +1697,7 @@
   }
 
   function clearFilters(b) {
-    Object.assign(b.view, { results: new Set(), rule: null, query: "", cols: {} });
+    Object.assign(b.view, { results: new Set(), rule: null, firm: null, query: "", cols: {} });
     $("#batch-search").value = "";
     $$("[data-cf]", el.colFilter).forEach((x) => {
       if (x.matches(".msel")) mselSet(x, []);
@@ -1810,6 +1830,646 @@
     return `<button class="btn small br-rej${on ? " on" : ""}" data-rj-toggle="${esc(r.code)}"
       title="${esc(why)} – Klick stuft um">${on ? "ja" : "nein"}</button>`;
   }
+
+  /* ----------------------- Auswertung (#/auswertung) ----------------------- */
+
+  /* Auswertung der Stapelprüfung nach der eigenen Metrik (Liste der Zurückweisungsgründe):
+     angenommen = konform + tolerierbar, abgelehnt = nicht konform, reines PDF = PDF ohne
+     E-Rechnung, nicht prüfbar = nicht geprüft (kein Prüfszenario, Prüfung fehlgeschlagen) oder
+     nicht lesbar. Annahmequote = angenommen / (angenommen + abgelehnt). Ausgewertet werden die
+     Zeilen, die die Liste gerade anzeigt (wie bei den Exporten). Alles wird bei jedem Zeichnen neu
+     berechnet; so wirken geänderte Zurückweisungsgründe und Filter sofort. */
+
+  const AN_CATS = [["acc", "angenommen"], ["rej", "abgelehnt"], ["pdf", "reines PDF"], ["np", "nicht prüfbar"]];
+  const AN_CAT_TIP = {
+    acc: "konform oder tolerierbar (Fehler, aber kein Zurückweisungsgrund)",
+    rej: "nicht konform: mindestens ein Fehler steht auf der Liste der Zurückweisungsgründe",
+    pdf: "PDF ohne eingebettete Rechnungsdaten (keine E-Rechnung); ohne Verkäufer, Datum und Käufer",
+    np: "nicht geprüft (kein Prüfszenario, z. B. ZUGFeRD MINIMUM), Prüfung fehlgeschlagen oder Datei nicht lesbar",
+  };
+  // Trend: die letzten TREND_K Rechnungen müssen übereinstimmen, mindestens TREND_MIN Rechnungen mit Ergebnis
+  const TREND_K = 2, TREND_MIN = 3;
+  const TRENDS = [
+    ["up", "verbessert", "Früher überwiegend abgelehnt, die letzten Rechnungen angenommen"],
+    ["down", "verschlechtert", "Früher überwiegend angenommen, die letzten Rechnungen abgelehnt"],
+    ["good", "stabil angenommen", "Alle Rechnungen angenommen"],
+    ["bad", "stabil abgelehnt", "Alle Rechnungen abgelehnt"],
+    ["mixed", "wechselhaft", "Kein eindeutiger Verlauf"],
+    ["few", "zu wenig Daten", `Weniger als ${TREND_MIN} datierte Rechnungen mit Ergebnis`],
+  ];
+  const TREND_LABEL = Object.fromEntries(TRENDS.map(([k, l]) => [k, l]));
+  const AN_LIMIT = 100;   // Zeilen je Tabelle, weitere per Knopf
+  const SPARK_MAX = 30;   // Punkte im Verlauf je Firma
+
+  function anCat(it) {
+    if (it.status === "failed") return "np";
+    if (it.cls === "ok" || it.cls === "tol") return "acc";
+    if (it.cls === "err") return "rej";
+    return it.cls === "none" ? "pdf" : "np";
+  }
+  const anQuote = (acc, rej) => (acc + rej ? acc / (acc + rej) : null);
+  const fmtPct = (q) => (q == null ? "–" : (q * 100).toLocaleString("de-DE", { maximumFractionDigits: 1 }) + " %");
+  const csvPct = (q) => (q == null ? "" : (q * 100).toFixed(1).replace(".", ","));
+  const monthKey = (d) => (d ? d.slice(0, 7) : null);
+  const fmtMonth = (ym) => `${ym.slice(5, 7)}/${ym.slice(0, 4)}`;
+  const addSum = (m, it) => {
+    const n = numOrNull(it.due);
+    if (n == null) return;
+    const cur = it.currency || "EUR";
+    m.set(cur, (m.get(cur) || 0) + n);
+  };
+  const sumHtml = (m) => (m.size ? [...m].map(([cur, n]) => money(n, cur)).join(" + ") : "–");
+  const fmtLabel = (it) => it.profile || it.format || "(unbekannt)";
+  const newCounts = () => ({ n: 0, acc: 0, rej: 0, pdf: 0, np: 0, sums: new Map() });
+  function countInto(c, it, cat) {
+    c.n++;
+    c[cat]++;
+    if (cat !== "pdf") addSum(c.sums, it);
+  }
+
+  // Trend aus der zeitlich geordneten Folge angenommen (true) / abgelehnt (false)
+  function trendOf(pts) {
+    if (pts.length < TREND_MIN) return { trend: "few" };
+    const last = pts[pts.length - 1].acc;
+    if (pts.every((p) => p.acc === last)) return { trend: last ? "good" : "bad" };
+    let start = pts.length - 1;   // Beginn der letzten gleichen Folge
+    while (start > 0 && pts[start - 1].acc === last) start--;
+    const runLen = pts.length - start;
+    const before = pts.slice(0, start);
+    const opposite = before.filter((p) => p.acc !== last).length;
+    if (runLen >= TREND_K && opposite * 2 > before.length) return { trend: last ? "up" : "down", since: pts[start].date };
+    return { trend: "mixed" };
+  }
+
+  function computeAnalysis(b) {
+    const all = exportItems(b);
+    let list = all, dupSkipped = 0;
+    /* Doppelte Rechnungen (gleiche Nummer, gleicher Verkäufer) mit gleichem Ergebnis nur einmal, die mit
+       der kleinsten Nr. (z. B. ZUGFeRD-PDF und daraus gelesene XML). Mit anderem Ergebnis zählen sie
+       getrennt: Eine abgelehnte Rechnung und ihre berichtigte Neueinreichung sind zwei Einreichungen. */
+    if (b.an.dedup) {
+      const firstOf = new Map();   // Gruppe -> Kategorie -> erste Datei
+      for (const it of all) {
+        if (!isDup(it)) continue;
+        let m = firstOf.get(it.dupGroup);
+        if (!m) firstOf.set(it.dupGroup, m = new Map());
+        const cat = anCat(it), cur = m.get(cat);
+        if (!cur || it.nr < cur.nr) m.set(cat, it);
+      }
+      list = all.filter((it) => !isDup(it) || firstOf.get(it.dupGroup).get(anCat(it)) === it);
+      dupSkipped = all.length - list.length;
+    }
+
+    const total = newCounts(), currencies = new Set();
+    /* Firma: Rechnungen mit gleicher USt-IdNr. oder gleichem Namen des Verkäufers gehören zusammen,
+       auch über Dritte (Union-Find). So trennt eine fehlerhafte USt-IdNr. eine Rechnung nicht von ihrer
+       Firma. Über alle Dateien, damit auch nicht mitgezählte Duplikate ihrer Firma zugeordnet sind. */
+    const parent = new Map();
+    const find = (x) => { while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x); } return x; };
+    const nodesOf = (it) => [normVat(it.sellerVat) && "v:" + normVat(it.sellerVat), normName(it.seller) && "n:" + normName(it.seller)].filter(Boolean);
+    for (const it of all) {
+      const ns = nodesOf(it);
+      for (const n of ns) if (!parent.has(n)) parent.set(n, n);
+      if (ns.length === 2) { const a = find(ns[0]), c = find(ns[1]); if (a !== c) parent.set(c, a); }
+    }
+    const firmKey = (it) => { const ns = nodesOf(it); return ns.length ? find(ns[0]) : null; };
+    const firmNrs = new Map();   // alle Dateien (auch nicht mitgezählte Duplikate) je Firma, für den Sprung in die Liste
+    for (const it of all) {
+      const k = firmKey(it);
+      if (!k) continue;
+      if (!firmNrs.has(k)) firmNrs.set(k, new Set());
+      firmNrs.get(k).add(it.nr);
+    }
+    const firms = new Map(), months = new Map(), formats = new Map(), buyers = new Map(), folders = new Map();
+    let undated = 0, noFirm = 0;
+
+    for (const it of list) {
+      const cat = anCat(it);
+      countInto(total, it, cat);
+      if (cat !== "pdf" && numOrNull(it.due) != null) currencies.add(it.currency || "EUR");
+      const date = normDate(it.issueDate);
+      if (cat !== "pdf" && !date) undated++;
+
+      // Format/Profil
+      const fk = (it.format || "") + "\u0000" + (it.profile || "");
+      let fo = formats.get(fk);
+      if (!fo) formats.set(fk, fo = Object.assign(newCounts(), { format: it.format || (it.status === "failed" ? "(nicht lesbar)" : "–"), profile: it.profile || "–", firms: new Set() }));
+      countInto(fo, it, cat);
+
+      // Ordner (für reine PDFs; ohne Zuordnung zu einer Firma)
+      const parts = String(it.path || "").split(/[\\/]+/).slice(0, -1);
+      const depth = b.an.depth === "all" ? parts.length : Math.min(Number(b.an.depth) || 1, parts.length);
+      const folder = parts.slice(0, depth).join("/") || "(oberster Ordner)";
+      let fd = folders.get(folder);
+      if (!fd) folders.set(folder, fd = { folder, n: 0, pdf: 0, einv: 0 });
+      fd.n++;
+      if (cat === "pdf") fd.pdf++;
+      else if (it.status !== "failed") fd.einv++;
+
+      if (cat === "pdf") continue;
+
+      // Monat
+      if (date) {
+        const ym = monthKey(date);
+        let mo = months.get(ym);
+        if (!mo) months.set(ym, mo = { ym, n: 0, acc: 0, rej: 0, np: 0 });
+        mo.n++;
+        mo[cat]++;
+      }
+
+      // Firma
+      const key = firmKey(it);
+      if (!key) { noFirm++; continue; }
+      fo.firms.add(key);
+      let f = firms.get(key);
+      if (!f) {
+        firms.set(key, f = Object.assign(newCounts(), { key, nrs: firmNrs.get(key), names: new Map(), vats: new Map(),
+          pts: [], undated: 0, first: null, last: null, rejCodes: new Map(), fmts: new Map(), fmtPts: [] }));
+      }
+      countInto(f, it, cat);
+      if (it.seller) f.names.set(it.seller, (f.names.get(it.seller) || 0) + 1);
+      const vat = normVat(it.sellerVat);
+      if (vat) f.vats.set(vat, (f.vats.get(vat) || 0) + 1);
+      if (date) {
+        if (!f.first || date < f.first) f.first = date;
+        if (!f.last || date > f.last) f.last = date;
+        if (cat !== "np") f.pts.push({ date, nr: it.nr, acc: cat === "acc", it });
+        f.fmtPts.push({ date, nr: it.nr, fmt: fmtLabel(it) });
+      } else f.undated++;
+      if (cat === "rej") for (const c of rejectCodesOf(it)) f.rejCodes.set(c, (f.rejCodes.get(c) || 0) + 1);
+      const fl = fmtLabel(it);
+      f.fmts.set(fl, (f.fmts.get(fl) || 0) + 1);
+
+      // Käufer
+      const bk = normName(it.buyer) || "";
+      let bu = buyers.get(bk);
+      if (!bu) buyers.set(bk, bu = Object.assign(newCounts(), { name: it.buyer || "(ohne Käufer)", firms: new Set() }));
+      countInto(bu, it, cat);
+      bu.firms.add(key);
+    }
+
+    const byDate = (x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : x.nr - y.nr);
+    for (const f of firms.values()) {
+      const byCount = (m) => [...m].sort((x, y) => y[1] - x[1] || COLL.compare(x[0], y[0])).map(([k]) => k);
+      f.allNames = byCount(f.names);
+      f.allVats = byCount(f.vats);
+      f.name = f.allNames[0] || f.key.slice(2);
+      f.vat = f.allVats[0] || "";
+      f.quote = anQuote(f.acc, f.rej);
+      f.pts.sort(byDate);
+      Object.assign(f, trendOf(f.pts));
+      f.lastAcc = f.pts.length ? f.pts[f.pts.length - 1].acc : null;
+      f.topCodes = [...f.rejCodes].sort((x, y) => y[1] - x[1] || COLL.compare(x[0], y[0]));
+      // Formatwechsel: erstes und letztes Format nach Datum, Datum des ersten Auftretens des letzten Formats
+      f.fmtPts.sort(byDate);
+      if (f.fmtPts.length) {
+        f.firstFmt = f.fmtPts[0].fmt;
+        f.lastFmt = f.fmtPts[f.fmtPts.length - 1].fmt;
+        if (f.firstFmt !== f.lastFmt) {
+          let s = f.fmtPts.length - 1;
+          while (s > 0 && f.fmtPts[s - 1].fmt === f.lastFmt) s--;
+          f.fmtSince = f.fmtPts[s].date;
+        }
+      }
+    }
+
+    // Monate lückenlos von erstem bis letztem (höchstens 20 Jahre, sonst nur die vorhandenen)
+    let monthList = [...months.values()].sort((x, y) => (x.ym < y.ym ? -1 : 1));
+    if (monthList.length > 1) {
+      const [y0, m0] = monthList[0].ym.split("-").map(Number), [y1, m1] = monthList[monthList.length - 1].ym.split("-").map(Number);
+      const span = (y1 - y0) * 12 + (m1 - m0) + 1;
+      if (span <= 240) {
+        const filled = [];
+        for (let i = 0; i < span; i++) {
+          const y = y0 + Math.floor((m0 - 1 + i) / 12), m = ((m0 - 1 + i) % 12) + 1;
+          const ym = `${y}-${String(m).padStart(2, "0")}`;
+          filled.push(months.get(ym) || { ym, n: 0, acc: 0, rej: 0, np: 0 });
+        }
+        monthList = filled;
+      }
+    }
+
+    // Zurückweisungsgründe im Vergleich: alle Fehlercodes der ausgewerteten Rechnungen.
+    // Auf der Liste: wie viele Rechnungen er ablehnt, davon nur wegen ihm (würden beim Tolerieren angenommen).
+    // Nicht auf der Liste: wie viele angenommene Rechnungen ihn haben (würden beim Aufnehmen abgelehnt).
+    const reasons = new Map();
+    for (const it of list) {
+      const cat = anCat(it);
+      if (cat !== "acc" && cat !== "rej") continue;
+      const errs = [...new Set(itemErrorCodes(it))];
+      if (!errs.length) continue;
+      const rej = errs.filter(isRejectCode);
+      const key = firmKey(it);
+      for (const code of errs) {
+        let r = reasons.get(code);
+        if (!r) reasons.set(code, r = { code, on: isRejectCode(code), label: b.rules.get(code)?.label || "", files: 0, rejFiles: 0, sole: 0, accWith: 0, firms: new Set() });
+        r.files++;
+        if (key) r.firms.add(key);
+        if (cat === "rej" && r.on) { r.rejFiles++; if (rej.length === 1) r.sole++; }
+        if (cat === "acc") r.accWith++;
+      }
+    }
+    for (const r of reasons.values()) r.effect = r.on ? r.sole : r.accWith;
+
+    return { all, list, dupSkipped, total, currencies: [...currencies].sort(), firms: [...firms.values()], months: monthList,
+      formats: [...formats.values()], buyers: [...buyers.values()], folders: [...folders.values()], reasons: [...reasons.values()],
+      undated, noFirm };
+  }
+
+  /* Tabellen: Spalten { h, title, r (rechtsbündig), cls, csvOnly (nur im CSV), html(row), csv(row), sort(row) }. Klick auf eine
+     Überschrift sortiert, "weitere anzeigen" blendet je AN_LIMIT Zeilen mehr ein. Die zuletzt gezeichneten
+     Zeilen (sortiert, gefiltert) stehen in b.an.tables für CSV-Export und Klicks. */
+  function anSortRows(b, key, cols, rows, def) {
+    const s = b.an.sort[key] || def;
+    if (!s) return rows;
+    const col = cols[s.i];
+    const val = (r) => { const v = col.sort(r); return v === "" || v === undefined ? null : v; };
+    return rows.map((r, i) => ({ r, i, v: val(r) }))
+      .sort((x, y) => (x.v === null) - (y.v === null) || (x.v === null ? 0 : s.dir * cmpVal(x.v, y.v)) || x.i - y.i)
+      .map((x) => x.r);
+  }
+
+  function anTable(b, key, cols, rows, opt = {}) {
+    rows = anSortRows(b, key, cols, rows, opt.sort);
+    b.an.tables[key] = { cols, rows, name: opt.file || key };
+    const limit = b.an.limit[key] || AN_LIMIT;
+    const shown = rows.slice(0, limit);
+    const s = b.an.sort[key] || opt.sort;
+    const head = cols.map((c, i) => {
+      if (c.csvOnly) return "";
+      const on = s && s.i === i ? (s.dir === 1 ? " sort-asc" : " sort-desc") : "";
+      return `<th class="${c.r ? "r" : ""}${on}" data-an-sort="${key}:${i}"${c.title ? ` title="${esc(c.title)}"` : ""}>${esc(c.h)}</th>`;
+    }).join("");
+    const body = shown.length ? shown.map((r, i) =>
+      `<tr${opt.click ? ` class="an-click" data-an-row="${key}:${i}"${opt.rowTitle ? ` title="${esc(opt.rowTitle(r))}"` : ""}` : ""}>${
+        cols.filter((c) => !c.csvOnly).map((c) => `<td${c.r ? ' class="r"' : c.cls ? ` class="${c.cls}"` : ""}>${c.html(r)}</td>`).join("")}</tr>`).join("")
+      : `<tr><td colspan="${cols.filter((c) => !c.csvOnly).length}" class="b-wait">${esc(opt.empty || "Keine Daten.")}</td></tr>`;
+    const more = rows.length > limit
+      ? `<button class="btn small an-more" data-an-more="${key}">Weitere ${fmtInt(Math.min(AN_LIMIT, rows.length - limit))} von ${fmtInt(rows.length - limit)} anzeigen</button>` : "";
+    return `<div class="tbl-wrap"><table class="tbl an-tbl"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>${more}`;
+  }
+
+  const csvBtn = (key, label = "CSV") => `<button class="btn small" data-an-csv="${key}" title="Tabelle als CSV für Excel speichern (alle Zeilen)">${label}</button>`;
+  const anCard = (title, actions, body, note) => `<div class="card an-card"><div class="an-head"><h3>${title}</h3><div class="an-actions">${actions}</div></div>
+    ${note ? `<p class="batch-note">${note}</p>` : ""}${body}</div>`;
+
+  // Wiederkehrende Spalten: Anzahl je Kategorie und Quote
+  const intCol = (h, k, title) => ({ h, title, r: true, html: (r) => fmtInt(r[k]), csv: (r) => r[k], sort: (r) => r[k] });
+  const quoteCol = { h: "Annahmequote", title: "angenommen / (angenommen + abgelehnt)", r: true,
+    html: (r) => fmtPct(anQuote(r.acc, r.rej)), csv: (r) => csvPct(anQuote(r.acc, r.rej)), sort: (r) => anQuote(r.acc, r.rej) };
+  const sumCols = (curs) => curs.map((cur) => ({ h: `Betrag ${cur}`, title: "Summe „Zu zahlen“ (ohne reine PDFs)", r: true,
+    html: (r) => (r.sums.has(cur) ? money(r.sums.get(cur), cur) : "–"), csv: (r) => csvNum(r.sums.get(cur)), sort: (r) => r.sums.get(cur) ?? null }));
+
+  function trendBadge(f) {
+    const t = TRENDS.find(([k]) => k === f.trend);
+    return `<span class="an-trend ${f.trend}" title="${esc(t[2])}">${esc(t[1])}</span>`;
+  }
+  function sparkHtml(f) {
+    const pts = f.pts.slice(-SPARK_MAX);
+    const more = f.pts.length > SPARK_MAX ? `<span class="an-spark-more" title="Nur die letzten ${SPARK_MAX} von ${f.pts.length} Rechnungen">…</span>` : "";
+    return `<span class="an-spark">${more}${pts.map((p) => `<span class="an-dot ${p.acc ? "acc" : "rej"}" title="${esc(`${plainDate(p.date)} · Nr. ${p.nr} · ${p.acc ? "angenommen" : "abgelehnt"}${p.it.number ? " · " + p.it.number : ""}`)}"></span>`).join("")}</span>`;
+  }
+
+  function renderAnalysis(b) {
+    b.an.lastRender = performance.now();
+    const d = b.anData = computeAnalysis(b);
+    b.an.tables = {};
+    const t = d.total, allN = b.items.length;
+    const scope = [`<b>${fmtInt(d.list.length)}</b> ${d.list.length === 1 ? "Datei" : "Dateien"} ausgewertet`];
+    if (b.filterFn) scope.push(`<span class="an-filtered">Listenfilter aktiv: ${fmtInt(d.all.length)} von ${fmtInt(allN)} Dateien</span> <button class="btn small" id="an-clear">Filter zurücksetzen</button>`);
+    if (d.dupSkipped) scope.push(`${fmtInt(d.dupSkipped)} ${d.dupSkipped === 1 ? "doppelte Datei" : "doppelte Dateien"} nicht mitgezählt`);
+    if (b.running) scope.push(`<span class="b-progress">Prüfung läuft noch (${fmtInt(b.counts.done)} von ${fmtInt(allN)})</span>`);
+    $("#an-scope").innerHTML = scope.join(" · ");
+
+    if (!d.all.length) {
+      $("#an-body").innerHTML = `<div class="card"><div class="b-wait">Noch keine geprüften Dateien${b.filterFn ? " für diesen Filter" : ""}.</div></div>`;
+      return;
+    }
+
+    const html = [];
+    // 1. Übersicht
+    const q = anQuote(t.acc, t.rej);
+    const tiles = AN_CATS.map(([k, l]) => `<div class="an-tile ${k}" title="${esc(AN_CAT_TIP[k])}"><div class="an-tile-l">${esc(l)}</div>
+      <div class="an-tile-v">${fmtInt(t[k])}</div><div class="an-tile-s">${fmtPct(t.n ? t[k] / t.n : null)} der Dateien</div></div>`).join("");
+    const sumByCat = {};
+    for (const it of d.list) { const c = anCat(it); if (c !== "pdf") addSum(sumByCat[c] ||= new Map(), it); }
+    const ovRows = [
+      ["Dateien ausgewertet", fmtInt(t.n)],
+      ["Annahmequote (angenommen / angenommen + abgelehnt)", fmtPct(q)],
+      ...AN_CATS.filter(([k]) => k !== "pdf").map(([k, l]) => [`Betrag ${l}`, sumHtml(sumByCat[k] || new Map())]),
+      ["Firmen (Verkäufer)", fmtInt(d.firms.length)],
+      ["Doppelte Rechnungen", b.an.dedup ? `${fmtInt(d.dupSkipped)} ${d.dupSkipped === 1 ? "Datei" : "Dateien"} nicht mitgezählt (gleiche Rechnung mit gleichem Ergebnis zählt einmal)`
+        : `${fmtInt(d.all.filter(isDup).length)} doppelte Dateien, alle mitgezählt`],
+      ["Ohne Rechnungsdatum", fmtInt(d.undated) + " (nicht im Zeitverlauf und Trend)"],
+    ];
+    b.an.overview = { t, q, sumByCat, d };
+    html.push(anCard("Übersicht", csvBtn("overview"),
+      `<div class="an-tiles">${tiles}<div class="an-tile quote" title="angenommen / (angenommen + abgelehnt); reine PDFs und nicht prüfbare zählen nicht mit">
+        <div class="an-tile-l">Annahmequote</div><div class="an-tile-v">${fmtPct(q)}</div><div class="an-tile-s">${fmtInt(t.acc)} von ${fmtInt(t.acc + t.rej)} geprüften</div></div></div>
+       <table class="kv an-kv">${ovRows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v}</td></tr>`).join("")}</table>`,
+      `Maßstab ist die Liste der <a href="#/zurueckweisung" data-an-reject>Zurückweisungsgründe</a>: <b>angenommen</b> = konform oder tolerierbar,
+       <b>abgelehnt</b> = mindestens ein Zurückweisungsgrund. Wird die Liste geändert, rechnet die Auswertung sofort neu.`));
+
+    // 2./3. Je Firma mit Trend
+    const trendCounts = new Map(TRENDS.map(([k]) => [k, 0]));
+    for (const f of d.firms) trendCounts.set(f.trend, trendCounts.get(f.trend) + 1);
+    const chips = TRENDS.map(([k, l, tip]) => `<button class="btn small an-chip ${k}${b.an.trends.has(k) ? " active" : ""}" data-an-trend="${k}" title="${esc(tip)}">${esc(l)} <span class="an-chip-n">${fmtInt(trendCounts.get(k))}</span></button>`).join("");
+    html.push(anCard(`Je Firma (Verkäufer) <span class="count">${fmtInt(d.firms.length)}</span>`, csvBtn("firms"),
+      `<div class="an-toolbar"><div class="an-chips">${chips}</div>
+        <input type="search" id="an-firm-q" class="batch-search" placeholder="Firma oder USt-IdNr.…" value="${esc(b.an.firmQuery)}"></div>
+       <div id="an-firms"></div>`,
+      `Rechnungen mit gleicher USt-IdNr. (BT-31) oder gleichem Namen (BT-27) des Verkäufers bilden eine Firma; „+n“ nennt weitere Namen bzw. USt-IdNr. Der <b>Verlauf</b> zeigt die Rechnungen nach Rechnungsdatum
+       (grün angenommen, rot abgelehnt; nicht prüfbare und undatierte fehlen). <b>Trend</b>: „verbessert“ bzw. „verschlechtert“, wenn die letzten
+       ${TREND_K} oder mehr Rechnungen dasselbe Ergebnis haben und davor das andere überwog; „seit“ nennt das Datum der ersten Rechnung dieser Folge.
+       Klick auf eine Zeile zeigt die Rechnungen der Firma in der Liste.${d.noFirm ? ` Nicht enthalten: ${fmtInt(d.noFirm)} ${d.noFirm === 1 ? "Datei" : "Dateien"} ohne Verkäufer (z. B. nicht lesbar).` : ""}`));
+
+    // 4. Zeitverlauf
+    html.push(anCard("Zeitverlauf je Monat", csvBtn("months"),
+      d.months.length ? `${monthChart(d.months)}<details class="an-details"><summary>Als Tabelle</summary>${anTable(b, "months", [
+        { h: "Monat", html: (r) => fmtMonth(r.ym), csv: (r) => r.ym, sort: (r) => r.ym },
+        intCol("Rechnungen", "n"), intCol("angenommen", "acc"), intCol("abgelehnt", "rej"), intCol("nicht prüfbar", "np"), quoteCol,
+      ], d.months, { sort: { i: 0, dir: 1 }, file: "monate" })}</details>` : `<div class="b-wait">Keine Rechnung mit Rechnungsdatum.</div>`,
+      "Nach Rechnungsdatum (BT-2). Reine PDFs haben kein Datum und fehlen hier."));
+
+    // 5. Zurückweisungsgründe im Vergleich
+    html.push(anCard("Zurückweisungsgründe im Vergleich", csvBtn("reasons"), anTable(b, "reasons", [
+      { h: "Regel", html: (r) => `<span class="br-code sev-error">${esc(r.code)}</span>`, csv: (r) => csvText(r.code), sort: (r) => r.code },
+      { h: "Zurückweisungsgrund", title: "Steht der Fehlercode auf der Liste? Klick stuft ihn um.", html: (r) => ruleRejectCell({ code: r.code, severity: "error" }),
+        csv: (r) => (r.on ? "ja" : "nein"), sort: (r) => (r.on ? 0 : 1) },
+      { h: "Meldung", cls: "br-label", html: (r) => `<span title="${esc(r.label)}">${esc(r.label)}</span>`, csv: (r) => csvText(r.label), sort: (r) => r.label },
+      intCol("Rechnungen mit Fehler", "files", "Angenommene und abgelehnte Rechnungen mit diesem Fehler"),
+      { h: "davon abgelehnt", r: true, title: "Rechnungen, die (auch) wegen dieses Grundes abgelehnt sind", html: (r) => (r.on ? fmtInt(r.rejFiles) : "–"), csv: (r) => (r.on ? r.rejFiles : ""), sort: (r) => (r.on ? r.rejFiles : null) },
+      { h: "Anteil an abgelehnten", r: true, html: (r) => (r.on && t.rej ? fmtPct(r.rejFiles / t.rej) : "–"), csv: (r) => (r.on && t.rej ? csvPct(r.rejFiles / t.rej) : ""), sort: (r) => (r.on && t.rej ? r.rejFiles / t.rej : null) },
+      { h: "Wirkung beim Umstufen", r: true, title: "ja → nein: so viele Rechnungen würden angenommen (nur an diesem Grund gescheitert). nein → ja: so viele angenommene Rechnungen würden abgelehnt.",
+        html: (r) => (r.effect ? `<span class="an-effect ${r.on ? "acc" : "rej"}">${r.on ? "+" + fmtInt(r.effect) + " angenommen" : "+" + fmtInt(r.effect) + " abgelehnt"}</span>` : "–"),
+        csv: (r) => (r.effect ? (r.on ? "+" : "-") + r.effect : 0), sort: (r) => r.effect },
+      { h: "Firmen", r: true, html: (r) => fmtInt(r.firms.size), csv: (r) => r.firms.size, sort: (r) => r.firms.size },
+    ], d.reasons, { sort: { i: 3, dir: -1 }, click: true, file: "gruende", empty: "Keine Fehler in den ausgewerteten Rechnungen.", rowTitle: () => "Klick zeigt die Rechnungen mit diesem Fehler in der Liste" }),
+    `Alle Fehlercodes der angenommenen und abgelehnten Rechnungen. Die Spalte <b>Wirkung beim Umstufen</b> zeigt, was sich ändert, wenn der Code
+     umgestuft wird: Für einen Zurückweisungsgrund die Rechnungen, die <i>nur</i> an ihm scheitern; für einen tolerierten Fehler die angenommenen
+     Rechnungen, die ihn haben. Klick auf „ja“/„nein“ stuft um, Klick auf die Zeile zeigt die Rechnungen in der Liste.`));
+
+    // 6. Nach Format/Profil
+    html.push(anCard("Nach Format und Profil", csvBtn("formats"), anTable(b, "formats", [
+      { h: "Format", html: (r) => esc(r.format), csv: (r) => csvText(r.format), sort: (r) => r.format },
+      { h: "Profil", html: (r) => esc(r.profile), csv: (r) => csvText(r.profile), sort: (r) => r.profile },
+      intCol("Dateien", "n"), intCol("angenommen", "acc"), intCol("abgelehnt", "rej"), intCol("reines PDF", "pdf"), intCol("nicht prüfbar", "np"), quoteCol,
+      { h: "Firmen", r: true, html: (r) => fmtInt(r.firms.size), csv: (r) => r.firms.size, sort: (r) => r.firms.size },
+    ], d.formats, { sort: { i: 2, dir: -1 }, file: "formate" })));
+
+    // 7. Je Käufer
+    html.push(anCard(`Je Käufer <span class="count">${fmtInt(d.buyers.length)}</span>`, csvBtn("buyers"), anTable(b, "buyers", [
+      { h: "Käufer", html: (r) => esc(r.name), csv: (r) => csvText(r.name), sort: (r) => r.name },
+      intCol("Rechnungen", "n"), intCol("angenommen", "acc"), intCol("abgelehnt", "rej"), intCol("nicht prüfbar", "np"), quoteCol,
+      { h: "Firmen", title: "Verschiedene Verkäufer", r: true, html: (r) => fmtInt(r.firms.size), csv: (r) => r.firms.size, sort: (r) => r.firms.size },
+      ...sumCols(d.currencies),
+    ], d.buyers, { sort: { i: 1, dir: -1 }, file: "kaeufer" }), "Käufer nach Name (BT-44). Reine PDFs haben keinen Käufer und fehlen hier."));
+
+    // 8. Stand der Umstellung
+    const einv = t.n - t.pdf;
+    const switched = d.firms.filter((f) => f.fmts.size > 1);
+    const depthSel = `<label class="br-opt">Ordnerebene <select id="an-depth">${[["1", "1"], ["2", "2"], ["3", "3"], ["all", "ganzer Pfad"]].map(([v, l]) =>
+      `<option value="${v}"${String(b.an.depth) === v ? " selected" : ""}>${l}</option>`).join("")}</select></label>`;
+    const pdfFolders = d.folders.filter((f) => f.pdf);
+    html.push(anCard("Stand der Umstellung auf E-Rechnung", csvBtn("folders", "CSV Ordner") + csvBtn("fmtfirms", "CSV Formatwechsel"),
+      `<div class="an-tiles"><div class="an-tile acc"><div class="an-tile-l">E-Rechnungen</div><div class="an-tile-v">${fmtInt(einv)}</div><div class="an-tile-s">${fmtPct(t.n ? einv / t.n : null)} der Dateien</div></div>
+        <div class="an-tile pdf"><div class="an-tile-l">reine PDFs</div><div class="an-tile-v">${fmtInt(t.pdf)}</div><div class="an-tile-s">${fmtPct(t.n ? t.pdf / t.n : null)} der Dateien</div></div>
+        <div class="an-tile"><div class="an-tile-l">Firmen mit Formatwechsel</div><div class="an-tile-v">${fmtInt(switched.length)}</div><div class="an-tile-s">von ${fmtInt(d.firms.length)} Firmen</div></div></div>
+       <h4 class="an-sub">Reine PDFs je Ordner ${depthSel}</h4>
+       <p class="batch-note">Reine PDFs enthalten keinen Verkäufer; sie werden deshalb keiner Firma zugeordnet, nur ihrem Ordner.</p>
+       ${anTable(b, "folders", [
+        { h: "Ordner", html: (r) => esc(r.folder), csv: (r) => csvText(r.folder), sort: (r) => r.folder },
+        intCol("Dateien", "n"), intCol("reine PDFs", "pdf"), intCol("E-Rechnungen", "einv"),
+        { h: "Anteil reine PDFs", r: true, html: (r) => fmtPct(r.n ? r.pdf / r.n : null), csv: (r) => csvPct(r.n ? r.pdf / r.n : null), sort: (r) => (r.n ? r.pdf / r.n : null) },
+      ], pdfFolders, { sort: { i: 2, dir: -1 }, file: "ordner", empty: "Keine reinen PDFs." })}
+       <h4 class="an-sub">Formatwechsel je Firma</h4>
+       <p class="batch-note">Firmen, deren E-Rechnungen in mehr als einem Format oder Profil kommen, mit dem ersten und letzten Format nach Rechnungsdatum.</p>
+       ${anTable(b, "fmtfirms", [
+        { h: "Firma", html: (r) => esc(r.name), csv: (r) => csvText(r.name), sort: (r) => r.name },
+        { h: "USt-IdNr.", html: (r) => esc(r.vat || "–"), csv: (r) => csvText(r.vat), sort: (r) => r.vat },
+        { h: "Formate", html: (r) => esc([...r.fmts].map(([k, n]) => `${k} (${n})`).join(", ")), csv: (r) => csvText([...r.fmts].map(([k, n]) => `${k} (${n})`).join(", ")), sort: (r) => r.fmts.size },
+        { h: "Erstes Format", html: (r) => esc(r.firstFmt || "–"), csv: (r) => csvText(r.firstFmt), sort: (r) => r.firstFmt },
+        { h: "Letztes Format", html: (r) => esc(r.lastFmt || "–"), csv: (r) => csvText(r.lastFmt), sort: (r) => r.lastFmt },
+        { h: "Letztes Format seit", html: (r) => esc(plainDate(r.fmtSince) || "–"), csv: (r) => csvText(plainDate(r.fmtSince)), sort: (r) => r.fmtSince },
+      ], switched, { sort: { i: 5, dir: -1 }, file: "formatwechsel", empty: "Keine Firma mit mehreren Formaten.", click: true,
+        rowTitle: () => "Klick zeigt die Rechnungen dieser Firma in der Liste" })}`));
+
+    $("#an-body").innerHTML = html.join("");
+    renderFirms(b);
+  }
+
+  const FIRM_COLS = () => [
+    { h: "Firma", html: (r) => esc(r.name) + moreHint(r.allNames, "Weitere Namen"), csv: (r) => csvText(r.allNames.join(", ") || r.name), sort: (r) => r.name },
+    { h: "USt-IdNr.", html: (r) => esc(r.vat || "–") + moreHint(r.allVats, "Weitere USt-IdNr."), csv: (r) => csvText(r.allVats.join(", ")), sort: (r) => r.vat },
+    intCol("Rechnungen", "n"), intCol("angenommen", "acc"), intCol("abgelehnt", "rej"), intCol("nicht prüfbar", "np"), quoteCol,
+    { h: "Trend", html: (r) => trendBadge(r) + (r.since ? `<div class="an-since">seit ${esc(plainDate(r.since))}</div>` : ""),
+      csv: (r) => csvText(TREND_LABEL[r.trend]), sort: (r) => TRENDS.findIndex(([k]) => k === r.trend) },
+    { h: "Trend seit", csvOnly: true, html: (r) => esc(plainDate(r.since) || "–"), csv: (r) => csvText(plainDate(r.since)), sort: (r) => r.since },
+    { h: "Verlauf", html: sparkHtml, csv: (r) => csvText(r.pts.map((p) => (p.acc ? "A" : "X")).join("")), sort: (r) => r.pts.length,
+      title: "Ergebnisse nach Rechnungsdatum: grün angenommen, rot abgelehnt (CSV: A/X)" },
+    { h: "Letztes Ergebnis", html: (r) => (r.lastAcc == null ? "–" : r.lastAcc ? `<span class="b-verdict ok">angenommen</span>` : `<span class="b-verdict err">abgelehnt</span>`),
+      csv: (r) => (r.lastAcc == null ? "" : r.lastAcc ? "angenommen" : "abgelehnt"), sort: (r) => (r.lastAcc == null ? null : r.lastAcc ? 1 : 0) },
+    { h: "Erste Rechnung", html: (r) => esc(plainDate(r.first) || "–"), csv: (r) => csvText(plainDate(r.first)), sort: (r) => r.first },
+    { h: "Letzte Rechnung", html: (r) => esc(plainDate(r.last) || "–"), csv: (r) => csvText(plainDate(r.last)), sort: (r) => r.last },
+    { h: "Häufigste Zurückweisungsgründe", cls: "an-codes", html: (r) => esc(r.topCodes.slice(0, 3).map(([c, n]) => `${c} (${n})`).join(", ") || "–"),
+      csv: (r) => csvText(r.topCodes.map(([c, n]) => `${c} (${n})`).join(", ")), sort: (r) => r.topCodes[0]?.[1] ?? null },
+    ...sumCols(state.batch?.anData?.currencies || []),
+  ];
+
+  // "+n" mit Tooltip, wenn eine Firma unter mehreren Namen bzw. USt-IdNr. vorkommt
+  const moreHint = (list, label) => (list.length > 1
+    ? ` <span class="an-more-hint" title="${esc(label + ":\n" + list.slice(1).join("\n"))}">+${list.length - 1}</span>` : "");
+
+  // Firmentabelle allein neu zeichnen (Suche, Trendfilter), damit das Suchfeld den Fokus behält
+  function renderFirms(b) {
+    const d = b.anData, q = b.an.firmQuery.toLowerCase(), qv = q.replace(/\s+/g, "");
+    const rows = d.firms.filter((f) => (!b.an.trends.size || b.an.trends.has(f.trend))
+      && (!q || f.allNames.some((n) => lc(n).includes(q)) || f.allVats.some((v) => lc(v).includes(qv))));
+    $("#an-firms").innerHTML = anTable(b, "firms", FIRM_COLS(), rows, { sort: { i: 2, dir: -1 }, click: true, file: "firmen",
+      empty: "Keine Firma für diesen Filter.", rowTitle: () => "Klick zeigt die Rechnungen dieser Firma in der Liste" });
+  }
+
+  /* Säulen je Monat, gestapelt: angenommen (unten), abgelehnt, nicht prüfbar. Eine Achse (Anzahl);
+     die Quote steht im Tooltip und in der Tabelle. Status-Farben der App, dazu Legende und Tabelle. */
+  function monthChart(months) {
+    const W = 900, H = 240, L = 44, R = 8, T = 10, B = 28;
+    const max = Math.max(1, ...months.map((m) => m.n));
+    const step = niceStep(max / 4);
+    const top = Math.ceil(max / step) * step;
+    const pw = W - L - R, ph = H - T - B, band = pw / months.length;
+    const bw = Math.max(2, Math.min(24, band * 0.7));
+    const y = (v) => T + ph - (v / top) * ph;
+    const grid = [];
+    for (let v = 0; v <= top; v += step) {
+      grid.push(`<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="an-grid"/><text x="${L - 6}" y="${y(v) + 4}" class="an-ax" text-anchor="end">${fmtInt(v)}</text>`);
+    }
+    const every = Math.max(1, Math.ceil(months.length / Math.floor(pw / 56)));
+    const segs = [["acc", "var(--ok)"], ["rej", "var(--err)"], ["np", "var(--warn)"]];
+    const bars = months.map((m, i) => {
+      const cx = L + band * i + band / 2, x = cx - bw / 2;
+      let base = 0, out = "";
+      const visible = segs.filter(([k]) => m[k]);
+      visible.forEach(([k, color], j) => {
+        const y0 = y(base), y1 = y(base + m[k]);
+        const h = Math.max(0, y0 - y1 - (j > 0 ? 2 : 0));   // 2px Abstand zwischen den Segmenten
+        const isTop = j === visible.length - 1, r = Math.min(4, h, bw / 2);
+        out += isTop && h > 0
+          ? `<path d="M${x},${y1 + h} V${y1 + r} Q${x},${y1} ${x + r},${y1} H${x + bw - r} Q${x + bw},${y1} ${x + bw},${y1 + r} V${y1 + h} Z" fill="${color}"/>`
+          : `<rect x="${x}" y="${y1}" width="${bw}" height="${h}" fill="${color}"/>`;
+        base += m[k];
+      });
+      const label = i % every === 0 ? `<text x="${cx}" y="${H - 8}" class="an-ax" text-anchor="middle">${fmtMonth(m.ym)}</text>` : "";
+      const tip = `${fmtMonth(m.ym)}: ${fmtInt(m.n)} Rechnungen · ${fmtInt(m.acc)} angenommen · ${fmtInt(m.rej)} abgelehnt${m.np ? ` · ${fmtInt(m.np)} nicht prüfbar` : ""} · Quote ${fmtPct(anQuote(m.acc, m.rej))}`;
+      return `<g class="an-bar" data-tip="${esc(tip)}"><rect x="${L + band * i}" y="${T}" width="${band}" height="${ph}" class="an-hit"/>${out}${label}</g>`;
+    }).join("");
+    const legend = [["acc", "angenommen"], ["rej", "abgelehnt"], ["np", "nicht prüfbar"]]
+      .map(([k, l]) => `<span class="an-leg"><span class="an-sw ${k}"></span>${l}</span>`).join("");
+    return `<div class="an-legend">${legend}</div><div class="an-chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Rechnungen je Monat nach Ergebnis">
+      ${grid.join("")}<line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" class="an-base"/>${bars}</svg><div class="an-tip" hidden></div></div>`;
+  }
+  function niceStep(raw) {
+    const p = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1))));
+    const f = raw / p;
+    return Math.max(1, (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p);
+  }
+
+  function anCsv(b, key) {
+    const stem = exportStem(b) + "-auswertung-";
+    if (key === "overview") {
+      const { t, q, sumByCat } = b.an.overview;
+      const rows = [["Kennzahl", "Wert"], ["Dateien ausgewertet", t.n], ...AN_CATS.map(([k, l]) => [l, t[k]]),
+        ["Annahmequote %", csvPct(q)], ["Doppelte nicht mitgezählt", b.anData.dupSkipped], ["Listenfilter aktiv", b.filterFn ? "ja" : "nein"],
+        ["Firmen", b.anData.firms.length], ["Ohne Rechnungsdatum", b.anData.undated],
+        ...AN_CATS.filter(([k]) => k !== "pdf").flatMap(([k, l]) => [...(sumByCat[k] || new Map())].map(([cur, n]) => [`Betrag ${l} ${cur}`, csvNum(n)])),
+        ["Zurückweisungsgründe", csvText(reject.entries.map((e) => (e.except ? "!" : "") + e.code).join(", "))],
+        ["Prüflauf", csvText(fmtRun(b.run))]];
+      // Werte sind schon CSV-fertig (Zahl, csvPct, csvNum, csvText)
+      return { name: stem + "uebersicht.csv", text: BOM + rows.map(([k, v]) => csvText(k) + ";" + (v ?? "")).join("\r\n") + "\r\n" };
+    }
+    const tb = b.an.tables[key];
+    if (!tb) return null;
+    const text = BOM + tb.cols.map((c) => csvText(c.h)).join(";") + "\r\n" + tb.rows.map((r) => tb.cols.map((c) => c.csv(r) ?? "").join(";")).join("\r\n") + "\r\n";
+    return { name: stem + tb.name + ".csv", text };
+  }
+
+  function showAnalysis() {
+    const b = state.batch;
+    state.item = null;
+    showView("analysis");
+    $("#an-dedup").checked = b.an.dedup;
+    renderAnalysis(b);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  // Firma oder Regel in der Liste zeigen: Spaltenfilter bzw. Regelfilter setzen, zur Liste
+  function anShowInList(b, kind, r) {
+    if (kind === "firms" || kind === "fmtfirms") b.view.firm = { label: r.name, nrs: r.nrs };
+    else if (kind === "reasons") b.view.rule = r.code;
+    else return;
+    b.filterFn = compileFilter(b.view);
+    b.view.page = 0;
+    b.dirty = true;
+    b.scrollY = 0;
+    go("#/liste");
+  }
+
+  function wireAnalysis() {
+    const body = $("#an-body");
+    body.addEventListener("click", (e) => {
+      const b = state.batch;
+      if (!b) return;
+      if (rejectClick(e)) return;   // Zurückweisungsgrund umstufen; rejectApplied zeichnet neu
+      if (e.target.closest("[data-an-reject]")) { e.preventDefault(); openReject(); return; }
+      const sort = e.target.closest("[data-an-sort]");
+      if (sort) {
+        const [key, i] = sort.dataset.anSort.split(":");
+        const cur = b.an.sort[key] || null, idx = Number(i);
+        const tbl = b.an.tables[key];
+        // erster Klick: Zahlen absteigend, Texte aufsteigend; dann umkehren
+        const firstDir = tbl && tbl.cols[idx].r ? -1 : 1;
+        b.an.sort[key] = cur && cur.i === idx ? { i: idx, dir: -cur.dir } : { i: idx, dir: firstDir };
+        if (key === "firms") renderFirms(b); else renderAnalysis(b);
+        return;
+      }
+      const more = e.target.closest("[data-an-more]");
+      if (more) {
+        const key = more.dataset.anMore;
+        b.an.limit[key] = (b.an.limit[key] || AN_LIMIT) + AN_LIMIT;
+        if (key === "firms") renderFirms(b); else renderAnalysis(b);
+        return;
+      }
+      const csv = e.target.closest("[data-an-csv]");
+      if (csv) {
+        const f = anCsv(b, csv.dataset.anCsv);
+        if (f) saveBlob(new Blob([f.text], { type: "text/csv;charset=utf-8" }), f.name);
+        return;
+      }
+      const chip = e.target.closest("[data-an-trend]");
+      if (chip) {
+        const k = chip.dataset.anTrend, s = b.an.trends;
+        if (e.ctrlKey || e.metaKey) { if (s.has(k)) s.delete(k); else s.add(k); }
+        else if (s.size === 1 && s.has(k)) s.clear();
+        else { s.clear(); s.add(k); }
+        $$("[data-an-trend]", body).forEach((x) => x.classList.toggle("active", s.has(x.dataset.anTrend)));
+        b.an.limit.firms = AN_LIMIT;
+        renderFirms(b);
+        return;
+      }
+      if (e.target.closest("#an-clear")) { clearFilters(b); renderAnalysis(b); return; }
+      const row = e.target.closest("tr[data-an-row]");
+      if (row && !e.target.closest("a, button")) {
+        const [key, i] = row.dataset.anRow.split(":");
+        const r = b.an.tables[key]?.rows[Number(i)];
+        if (r) anShowInList(b, key, r);
+      }
+    });
+    body.addEventListener("input", (e) => {
+      const b = state.batch;
+      if (!b || e.target.id !== "an-firm-q") return;
+      debouncedAn(() => { b.an.firmQuery = e.target.value.trim(); b.an.limit.firms = AN_LIMIT; renderFirms(b); });
+    });
+    body.addEventListener("change", (e) => {
+      const b = state.batch;
+      if (!b || e.target.id !== "an-depth") return;
+      b.an.depth = e.target.value;
+      renderAnalysis(b);
+    });
+    // Tooltip im Monatsdiagramm
+    body.addEventListener("mousemove", (e) => {
+      const g = e.target.closest?.(".an-bar"), chart = e.target.closest?.(".an-chart");
+      const tip = chart && $(".an-tip", chart);
+      $$(".an-bar.hover", body).forEach((x) => { if (x !== g) x.classList.remove("hover"); });
+      if (!tip) return;
+      if (!g) { tip.hidden = true; return; }
+      g.classList.add("hover");
+      tip.textContent = g.dataset.tip;
+      tip.hidden = false;
+      const rc = chart.getBoundingClientRect();
+      const x = e.clientX - rc.left, w = tip.offsetWidth;
+      tip.style.left = Math.max(0, Math.min(rc.width - w, x - w / 2)) + "px";
+      tip.style.top = Math.max(0, e.clientY - rc.top - tip.offsetHeight - 12) + "px";
+    });
+    body.addEventListener("mouseout", (e) => {
+      if (e.relatedTarget?.closest?.(".an-bar")) return;
+      $$(".an-tip", body).forEach((t) => { t.hidden = true; });
+      $$(".an-bar.hover", body).forEach((x) => x.classList.remove("hover"));
+    });
+    $("#an-dedup").addEventListener("change", (e) => {
+      const b = state.batch;
+      if (!b) return;
+      b.an.dedup = e.target.checked;
+      renderAnalysis(b);
+    });
+    $("#an-back").addEventListener("click", () => go("#/liste"));
+    $("#btn-batch-analysis").addEventListener("click", () => {
+      const b = state.batch;
+      if (!b) return;
+      b.scrollY = window.scrollY;
+      go("#/auswertung");
+    });
+  }
+  let anTypingTimer = 0;
+  const debouncedAn = (fn) => { clearTimeout(anTypingTimer); anTypingTimer = setTimeout(fn, 200); };
 
   /* ------------------ Zurückweisungsgründe bearbeiten ------------------- */
 
@@ -2494,6 +3154,11 @@
     b.view.rule = b.view.rule === tr.dataset.rule ? null : tr.dataset.rule;
     viewChanged(b);
   });
+  $("#batch-firm-chip").addEventListener("click", (e) => {
+    if (!e.target.closest(".b-chip-x") || !state.batch) return;
+    state.batch.view.firm = null;
+    viewChanged(state.batch);
+  });
   $("#batch-rule-chip").addEventListener("click", (e) => {
     if (!e.target.closest(".b-chip-x") || !state.batch) return;
     state.batch.view.rule = null;
@@ -2555,6 +3220,7 @@
     resetArmed = setTimeout(disarm, 5000);
   });
 
+  wireAnalysis();
   window.addEventListener("hashchange", route);
   loadSamples();
   el.rejectCount.textContent = reject.entries.length;

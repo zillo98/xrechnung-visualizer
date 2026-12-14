@@ -13,6 +13,10 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
   Regelverstöße, Hinweis auf doppelte Rechnungen; Liste und Prüfmeldungen je Dokument als CSV und
   JSON exportieren, die JSON-Exporte später wieder importieren, alle Prüfberichte als ZIP
   (siehe [unten](#stapelprüfung))
+- **Auswertung** der Stapelprüfung nach den eigenen Zurückweisungsgründen: Annahmequote, Statistik
+  je Firma mit Trend (verbessert, verschlechtert …), Zeitverlauf je Monat, Zurückweisungsgründe im
+  Vergleich, nach Format/Profil, je Käufer, Stand der Umstellung; jede Tabelle als CSV
+  (siehe [unten](#auswertung))
 - **ZUGFeRD-/Factur-X-PDFs**: die eingebettete Rechnungs-XML wird aus dem PDF/A-3-Container
   gelesen und wie eine XML-Rechnung geprüft und dargestellt
 - **Reine PDFs** ohne eingebettete Rechnungs-XML werden angezeigt, aber deutlich als
@@ -138,6 +142,68 @@ lassen sich auch einfach auf die Startseite ziehen.
 - Eingelesen werden nur Exporte dieser App, keine Berichte der KoSIT-Kommandozeile.
 
 ![Stapelprüfung](docs/10-stapelpruefung.png)
+
+### Auswertung
+
+Der Knopf **Auswertung** in der Stapelliste öffnet eine eigene Seite (`#/auswertung`). Maßstab ist die
+Liste der [Zurückweisungsgründe](#zurückweisungsgründe):
+
+| Kategorie | Ergebnis in der Liste |
+|---|---|
+| angenommen | konform oder tolerierbar |
+| abgelehnt | nicht konform (mindestens ein Zurückweisungsgrund) |
+| reines PDF | keine E-Rechnung (PDF ohne eingebettete Rechnungsdaten) |
+| nicht prüfbar | nicht geprüft (kein Prüfszenario, z. B. ZUGFeRD MINIMUM; Prüfung fehlgeschlagen) oder nicht lesbar |
+
+**Annahmequote** = angenommen / (angenommen + abgelehnt); reine PDFs und nicht prüfbare Dateien
+zählen nicht mit.
+
+- **Umfang**: Ausgewertet werden die Zeilen, die die Liste gerade anzeigt (wie bei den Exporten). Ist ein
+  Listenfilter aktiv, sagt die Seite das und bietet „Filter zurücksetzen“ an. **Doppelte Rechnungen**
+  (siehe oben) mit **gleichem Ergebnis** zählen standardmäßig nur einmal, mit der kleinsten Nr. (abschaltbar),
+  z. B. eine ZUGFeRD-PDF und die daraus gelesene XML. Mit anderem Ergebnis zählen beide: Eine abgelehnte
+  Rechnung und ihre berichtigte Neueinreichung mit derselben Nummer sind zwei Einreichungen.
+- **Sofort neu berechnet**, wenn sich die Zurückweisungsgründe ändern, auch während die Prüfung noch läuft
+  (dann höchstens alle 2 s).
+- **Übersicht**: Anzahl und Anteil je Kategorie, Annahmequote, Beträge („Zu zahlen“) je Kategorie und
+  Währung, Zahl der Firmen, Duplikate, Rechnungen ohne Datum.
+- **Je Firma (Verkäufer)**: Rechnungen mit gleicher USt-IdNr. (BT-31) oder gleichem Namen (BT-27, Groß-/
+  Kleinschreibung und Leerzeichen egal) gehören zu einer Firma, auch über Dritte. So bleibt eine Rechnung mit
+  fehlerhafter oder fehlender USt-IdNr. bei ihrer Firma. Angezeigt werden der häufigste Name und die häufigste
+  USt-IdNr., „+n“ nennt die übrigen. Zwei verschiedene Firmen mit genau gleichem Namen werden zusammengefasst. Je Firma: Anzahl,
+  angenommen, abgelehnt, nicht prüfbar, Quote, Trend, Verlauf, letztes Ergebnis, erste und letzte Rechnung,
+  häufigste Zurückweisungsgründe, Betrag je Währung. Klick auf eine Zeile zeigt genau die Rechnungen der Firma
+  in der Liste (Filter „Firma“ über der Tabelle, mit ✕ aufzuheben).
+- **Trend je Firma**: Die angenommenen und abgelehnten Rechnungen nach Rechnungsdatum (bei gleichem Datum
+  nach Nr.); nicht prüfbare und undatierte zählen nicht.
+
+  | Trend | Bedingung |
+  |---|---|
+  | zu wenig Daten | weniger als 3 solche Rechnungen |
+  | stabil angenommen / stabil abgelehnt | alle mit demselben Ergebnis |
+  | verbessert / verschlechtert | die letzten **2 oder mehr** Rechnungen haben dasselbe Ergebnis, und davor überwog das andere; „seit“ ist das Datum der ersten Rechnung dieser letzten Folge |
+  | wechselhaft | alles andere (z. B. nur die letzte Rechnung weicht ab) |
+
+  Die Knöpfe über der Tabelle filtern nach Trend (Strg-/⌘-Klick: mehrere). Die Spalte **Verlauf** zeigt
+  bis zu 30 Rechnungen als Punkte (grün rund angenommen, rot eckig abgelehnt), im CSV als Folge aus
+  `A` (angenommen) und `X` (abgelehnt).
+- **Zeitverlauf je Monat**: Säulen nach Rechnungsdatum (angenommen, abgelehnt, nicht prüfbar), Quote im
+  Tooltip und in der Tabelle darunter.
+- **Zurückweisungsgründe im Vergleich**: Jeder Fehlercode der angenommenen und abgelehnten Rechnungen mit
+  der Zahl der Rechnungen und Firmen, dem Anteil an den abgelehnten und der **Wirkung beim Umstufen**: bei
+  einem Zurückweisungsgrund die Rechnungen, die *nur* an ihm scheitern (würden angenommen), bei einem
+  tolerierten Fehler die angenommenen Rechnungen, die ihn haben (würden abgelehnt). „ja“/„nein“ stuft um,
+  ein Klick auf die Zeile zeigt die Rechnungen in der Liste.
+- **Nach Format und Profil** und **je Käufer** (Name, BT-44): dieselbe Aufteilung mit Quote.
+- **Stand der Umstellung**: Anteil E-Rechnungen und reine PDFs, reine PDFs je Ordner (Ordnerebene wählbar)
+  und Firmen, deren E-Rechnungen in mehr als einem Format oder Profil kommen, mit erstem und letztem Format.
+  Reine PDFs enthalten keinen Verkäufer, kein Datum und keinen Käufer; sie werden keiner Firma zugeordnet
+  und fehlen in Trend, Zeitverlauf und Käuferstatistik.
+- **Export**: Jede Tabelle hat einen Knopf **CSV** (Format wie die übrigen CSV-Exporte, alle Zeilen auch
+  über „weitere anzeigen“ hinaus, in der angezeigten Sortierung). Die Dateien heißen
+  `pruefung-<Start des Laufs>-auswertung-<tabelle>.csv` (`uebersicht`, `firmen`, `monate`, `gruende`,
+  `formate`, `kaeufer`, `ordner`, `formatwechsel`). Die Übersicht nennt auch, ob ein Listenfilter aktiv war,
+  und die verwendete Liste der Zurückweisungsgründe.
 
 ### Zurückweisungsgründe
 

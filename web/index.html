@@ -72,6 +72,7 @@
             <p class="menu-note">Exportiert werden die angezeigten Zeilen (alle Seiten). Liste und Meldungen sind über die Spalte „Nr.“ verknüpft.</p>
           </div>
         </details>
+        <button id="btn-batch-analysis" class="btn small primary" title="Annahmequote, Statistik je Firma mit Trend, Zeitverlauf, Zurückweisungsgründe im Vergleich – mit CSV-Export">Auswertung</button>
         <button id="btn-batch-import" class="btn small" title="Liste und/oder Meldungen aus einem früheren JSON-Export laden">Importieren…</button>
         <button id="btn-batch-attach" class="btn small" title="Ordner mit den Rechnungen wählen, damit sich die importierten Zeilen mit allen Details öffnen lassen" hidden>Dateien zuordnen…</button>
         <button id="btn-batch-new" class="btn small">Neue Prüfung</button>
@@ -112,6 +113,7 @@
           <button class="btn small" data-bf="dup" title="Gleiche Rechnungsnummer vom gleichen Verkäufer (USt-IdNr. oder Name)">doppelt</button>
         </div>
         <span id="batch-rule-chip" class="batch-rule-chip" hidden></span>
+        <span id="batch-firm-chip" class="batch-rule-chip" hidden></span>
         <button id="batch-clear" class="btn small" hidden>Filter zurücksetzen</button>
         <input type="search" id="batch-search" class="batch-search" placeholder="Suche: Datei, Rechnungsnr., Verkäufer, Käufer…">
       </div>
@@ -149,6 +151,21 @@
       </div>
       <div class="b-pager" id="batch-pager-bottom"></div>
     </div>
+  </section>
+
+  <!-- Auswertung der Stapelprüfung nach den Zurückweisungsgründen: eigene Ansicht unter #/auswertung -->
+  <section id="analysis-view" hidden>
+    <div class="batch-head">
+      <div>
+        <h2>Auswertung der Stapelprüfung</h2>
+        <div id="an-scope" class="batch-summary"></div>
+      </div>
+      <div class="batch-actions">
+        <label class="br-opt" title="Dateien mit gleicher Rechnungsnummer vom gleichen Verkäufer und gleichem Ergebnis (z. B. ZUGFeRD-PDF und daraus gelesene XML) zählen nur einmal, mit der kleinsten Nr. Mit anderem Ergebnis (z. B. abgelehnt und berichtigt neu eingereicht) zählen beide."><input type="checkbox" id="an-dedup" checked> Doppelte nur einmal zählen</label>
+        <button id="an-back" class="btn small">← Zur Liste</button>
+      </div>
+    </div>
+    <div id="an-body"></div>
   </section>
 
   <!-- Importierte Zeile ohne Datei: Eckdaten und Meldungen aus dem Import (#/liste/<Nr.>) -->
