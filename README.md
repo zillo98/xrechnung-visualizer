@@ -205,6 +205,12 @@ zählen nicht mit.
   `formate`, `kaeufer`, `ordner`, `formatwechsel`). Die Übersicht nennt auch, ob ein Listenfilter aktiv war,
   und die verwendete Liste der Zurückweisungsgründe.
 
+**Demo-Daten**: `samples/demo/` enthält 100 erfundene Rechnungen von zehn Lieferanten über 2026 (XRechnung
+CII, dazu EN 16931, ZUGFeRD MINIMUM, Duplikate und reine PDFs), mit gezielt eingebauten Fehlern, sodass jeder
+Trend vorkommt. Den Ordner auf die Startseite ziehen, dann **Auswertung**. Erzeugt mit
+`python tools/make_demo.py` (Python 3.10+, ohne weitere Pakete; jeder Lauf ergibt dieselben Dateien), dort
+steht auch, welcher Lieferant welche Geschichte hat.
+
 ### Zurückweisungsgründe
 
 Der Validator meldet jeden Regelverstoß als Fehler und empfiehlt dann, die Rechnung zurückzuweisen.
