@@ -596,3 +596,27 @@ footer {
 .an-details summary { cursor: pointer; color: var(--accent); font-size: 13px; }
 .an-since { font-size: 11px; color: var(--ink-soft); margin-top: 2px; }
 .an-more-hint { font-size: 11px; color: var(--accent); background: var(--accent-soft); border-radius: 99px; padding: 0 6px; cursor: help; }
+
+/* Fehleranalyse (#/fehler) */
+#errors-view .an-card { margin-bottom: 16px; }
+.fe-sev { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; }
+.fe-sev.error { background: var(--err-bg); color: var(--err); }
+.fe-sev.warning { background: var(--warn-bg); color: var(--warn); }
+.fe-sev.information { background: var(--info-bg); color: var(--info); }
+.an-tbl td.fe-codes { white-space: normal; min-width: 220px; }
+.fe-path { font-family: var(--mono); font-size: 12px; }
+.fe-rt { display: inline-block; padding: 1px 9px; border-radius: 99px; font-size: 12px; font-weight: 600; background: var(--bg); color: var(--ink-soft); }
+.fe-rt.up, .fe-rt.new { background: var(--err-bg); color: var(--err); }
+.fe-rt.down, .fe-rt.gone { background: var(--ok-bg); color: var(--ok); }
+.fe-rt.up::before { content: "↗ "; }
+.fe-rt.down::before { content: "↘ "; }
+.fe-heat { border-collapse: separate; border-spacing: 2px; font-size: 12px; }
+.fe-heat th { font-weight: 600; color: var(--ink-soft); }
+.fe-heat-corner { text-align: left; vertical-align: bottom; padding: 4px 8px 4px 0; }
+.fe-heat-col { height: 120px; vertical-align: bottom; padding: 0; width: 30px; }
+.fe-heat-col span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); font-family: var(--mono); font-size: 11px; font-weight: 500; white-space: nowrap; }
+.fe-heat-row { text-align: left; white-space: nowrap; max-width: 240px; overflow: hidden; text-overflow: ellipsis; padding-right: 8px; font-weight: 500; color: var(--ink); }
+.fe-heat-n { font-weight: 400; color: var(--ink-soft); font-size: 11px; }
+.fe-heat-cell { width: 30px; height: 26px; text-align: center; border-radius: 4px; background: var(--bg); font-variant-numeric: tabular-nums; }
+.fe-heat-cell.on { cursor: pointer; }
+.fe-heat-cell.on:hover { outline: 2px solid var(--ink); }

@@ -25,7 +25,7 @@
     batchDoc: $("#batch-doc"), bdStatus: $("#bd-status"), bdKv: $("#bd-kv"), bdMsgs: $("#bd-msgs"), bdCount: $("#bd-count"),
     dzBatch: $("#dz-batch"), importInput: $("#import-input"), attachInput: $("#attach-input"), btnImport: $("#btn-import"),
     rejectView: $("#reject-view"), rejectBody: $("#rj-table tbody"), rejectCount: $("#btn-reject-count"),
-    analysisView: $("#analysis-view"),
+    analysisView: $("#analysis-view"), errorsView: $("#errors-view"),
   };
 
   // batch: laufende/letzte Stapelprüfung (null = keine Liste); item: geöffnete Zeile der Liste
@@ -1027,7 +1027,7 @@
   /* ----------------------------- Ansichten ------------------------------ */
 
   // Adressen: "" Start, #/rechnung Einzelprüfung, #/liste Stapelliste, #/liste/<Nr.> Zeile der Liste,
-  // #/auswertung Auswertung der Stapelliste, #/zurueckweisung Zurückweisungsgründe.
+  // #/auswertung Auswertung der Stapelliste, #/fehler Fehleranalyse, #/zurueckweisung Zurückweisungsgründe.
   // So funktionieren Zurück/Vor des Browsers, und die Liste ist eine eigene Seite.
   function showView(name) {
     el.dropzone.hidden = name !== "start";
@@ -1036,6 +1036,7 @@
     el.result.hidden = name !== "result";
     el.rejectView.hidden = name !== "reject";
     el.analysisView.hidden = name !== "analysis";
+    el.errorsView.hidden = name !== "errors";
   }
 
   function go(hash) {
@@ -1051,6 +1052,7 @@
     if (m && b) { openItem(b, Number(m[1])); return; }
     if (h === "#/liste" && b) { showBatch(); return; }
     if (h === "#/auswertung" && b) { showAnalysis(); return; }
+    if (h === "#/fehler" && b) { showErrors(); return; }
     if (h === "#/rechnung" && state.res && !state.item) { showView("result"); return; }
     if (h === "#/zurueckweisung") { showReject(); return; }
     // unbekannte Adresse oder Zustand verloren (z. B. nach dem Neuladen): Startseite
@@ -1163,6 +1165,8 @@
       profiles: new Set(), strings: new Map(), rulesAll: false,
       // Auswertung: Sortierung und angezeigte Zeilen je Tabelle, Trendfilter, Suche, Ordnerebene
       an: { dedup: true, sort: {}, limit: {}, trends: new Set(), firmQuery: "", depth: "1", tables: {} },
+      // Fehleranalyse: Schweregrade der Warnungstabelle, Heatmap mit Warnungen und Größe, Tendenzfilter
+      fe: { noteSev: new Set(["warning", "information"]), heatWarn: false, heatSize: 15, ruleTrend: null },
     }, extra);
   }
 
@@ -1198,7 +1202,7 @@
     if (b.view.sort) sortBatch(b);
     b.dirty = true;
     if (!el.batch.hidden) renderBatch(b);
-    if (!el.analysisView.hidden) renderAnalysis(b);
+    if (!el.analysisView.hidden || !el.errorsView.hidden) anRerender(b);
   }
 
   // Eine Datei prüfen (Server-Modus "batch": ohne Darstellung und Quelltext). Aufbewahrt werden
@@ -1313,7 +1317,7 @@
     if (b) {
       reclassifyBatch(b);
       if (!el.batch.hidden) { renderTable(b); renderSummary(b); renderRules(b); }
-      if (!el.analysisView.hidden) renderAnalysis(b);
+      if (!el.analysisView.hidden || !el.errorsView.hidden) anRerender(b);
       if (!el.batchDoc.hidden && state.item) renderBatchDoc(b, state.item);
     }
     if (el.rejectView.hidden || keepTable) renderRejectHead(); else renderReject();
@@ -1332,8 +1336,9 @@
       const b = state.batch;
       if (!b) return;
       // Auswertung während der Prüfung höchstens alle 2 s neu rechnen (Klicks sollen nicht ins Leere gehen)
-      if (!el.analysisView.hidden) {
-        if (performance.now() - (b.an.lastRender || 0) > 2000 || !b.running) renderAnalysis(b);
+      if (!el.analysisView.hidden || !el.errorsView.hidden) {
+        const last = !el.analysisView.hidden ? b.an.lastRender : b.fe.lastRender;
+        if (performance.now() - (last || 0) > 2000 || !b.running) anRerender(b);
         else scheduleRender();
         return;
       }
@@ -1412,7 +1417,7 @@
       tests.push((it) => (it.status === "failed" ? r.has("fail") : it.status === "done" && r.has(it.cls))
         || (r.has("dup") && isDup(it)));
     }
-    if (v.rule) tests.push((it) => !!it.codes?.some((x) => x.code === v.rule));
+    if (v.rule) tests.push((it) => !!it.codes?.some((x) => x.code === v.rule) || !!it.msgs?.some((m) => m.s === "information" && ruleKey(m.c, m.t) === v.rule));
     if (v.firm) tests.push((it) => v.firm.nrs.has(it.nr));
     if (v.query) tests.push((it) => lc([it.path, it.number, it.seller, it.sellerVat, it.buyer].filter(Boolean).join(" ")).includes(v.query));
     const nr = parseRange(c.nr);
@@ -1525,7 +1530,7 @@
     if (v.rule) chip.innerHTML = `Regel <b>${esc(v.rule)}</b> <button class="b-chip-x" title="Regelfilter aufheben">✕</button>`;
     const fchip = $("#batch-firm-chip");
     fchip.hidden = !v.firm;
-    if (v.firm) fchip.innerHTML = `Firma <b>${esc(v.firm.label)}</b> <button class="b-chip-x" title="Firmenfilter aufheben">✕</button>`;
+    if (v.firm) fchip.innerHTML = `${esc(v.firm.kind || "Firma")} <b>${esc(v.firm.label)}</b> <button class="b-chip-x" title="Filter aufheben">✕</button>`;
     $("#batch-clear").hidden = !b.filterFn;
     renderPagers(b, pages);
   }
@@ -1901,7 +1906,8 @@
     return { trend: "mixed" };
   }
 
-  function computeAnalysis(b) {
+  // Ausgewertete Dateien (Listenfilter, Duplikate) und Zuordnung zu Firmen; für Auswertung und Fehleranalyse
+  function anScope(b) {
     const all = exportItems(b);
     let list = all, dupSkipped = 0;
     /* Doppelte Rechnungen (gleiche Nummer, gleicher Verkäufer) mit gleichem Ergebnis nur einmal, die mit
@@ -1920,7 +1926,6 @@
       dupSkipped = all.length - list.length;
     }
 
-    const total = newCounts(), currencies = new Set();
     /* Firma: Rechnungen mit gleicher USt-IdNr. oder gleichem Namen des Verkäufers gehören zusammen,
        auch über Dritte (Union-Find). So trennt eine fehlerhafte USt-IdNr. eine Rechnung nicht von ihrer
        Firma. Über alle Dateien, damit auch nicht mitgezählte Duplikate ihrer Firma zugeordnet sind. */
@@ -1940,6 +1945,12 @@
       if (!firmNrs.has(k)) firmNrs.set(k, new Set());
       firmNrs.get(k).add(it.nr);
     }
+    return { all, list, dupSkipped, firmKey, firmNrs };
+  }
+
+  function computeAnalysis(b) {
+    const { all, list, dupSkipped, firmKey, firmNrs } = anScope(b);
+    const total = newCounts(), currencies = new Set();
     const firms = new Map(), months = new Map(), formats = new Map(), buyers = new Map(), folders = new Map();
     let undated = 0, noFirm = 0;
 
@@ -2076,7 +2087,7 @@
       undated, noFirm };
   }
 
-  /* Tabellen: Spalten { h, title, r (rechtsbündig), cls, csvOnly (nur im CSV), html(row), csv(row), sort(row) }. Klick auf eine
+  /* Tabellen: Spalten { h, title, r (rechtsbündig), cls, style(row), csvOnly (nur im CSV), html(row), csv(row), sort(row) }. Klick auf eine
      Überschrift sortiert, "weitere anzeigen" blendet je AN_LIMIT Zeilen mehr ein. Die zuletzt gezeichneten
      Zeilen (sortiert, gefiltert) stehen in b.an.tables für CSV-Export und Klicks. */
   function anSortRows(b, key, cols, rows, def) {
@@ -2102,7 +2113,7 @@
     }).join("");
     const body = shown.length ? shown.map((r, i) =>
       `<tr${opt.click ? ` class="an-click" data-an-row="${key}:${i}"${opt.rowTitle ? ` title="${esc(opt.rowTitle(r))}"` : ""}` : ""}>${
-        cols.filter((c) => !c.csvOnly).map((c) => `<td${c.r ? ' class="r"' : c.cls ? ` class="${c.cls}"` : ""}>${c.html(r)}</td>`).join("")}</tr>`).join("")
+        cols.filter((c) => !c.csvOnly).map((c) => `<td${c.r ? ' class="r"' : c.cls ? ` class="${c.cls}"` : ""}${c.style ? ` style="${c.style(r)}"` : ""}>${c.html(r)}</td>`).join("")}</tr>`).join("")
       : `<tr><td colspan="${cols.filter((c) => !c.csvOnly).length}" class="b-wait">${esc(opt.empty || "Keine Daten.")}</td></tr>`;
     const more = rows.length > limit
       ? `<button class="btn small an-more" data-an-more="${key}">Weitere ${fmtInt(Math.min(AN_LIMIT, rows.length - limit))} von ${fmtInt(rows.length - limit)} anzeigen</button>` : "";
@@ -2130,16 +2141,22 @@
     return `<span class="an-spark">${more}${pts.map((p) => `<span class="an-dot ${p.acc ? "acc" : "rej"}" title="${esc(`${plainDate(p.date)} · Nr. ${p.nr} · ${p.acc ? "angenommen" : "abgelehnt"}${p.it.number ? " · " + p.it.number : ""}`)}"></span>`).join("")}</span>`;
   }
 
+  // Kopfzeile: Umfang, Listenfilter, Duplikate, laufende Prüfung
+  function anScopeLine(b, d) {
+    const allN = b.items.length;
+    const scope = [`<b>${fmtInt(d.list.length)}</b> ${d.list.length === 1 ? "Datei" : "Dateien"} ausgewertet`];
+    if (b.filterFn) scope.push(`<span class="an-filtered">Listenfilter aktiv: ${fmtInt(d.all.length)} von ${fmtInt(allN)} Dateien</span> <button class="btn small an-clear">Filter zurücksetzen</button>`);
+    if (d.dupSkipped) scope.push(`${fmtInt(d.dupSkipped)} ${d.dupSkipped === 1 ? "doppelte Datei" : "doppelte Dateien"} nicht mitgezählt`);
+    if (b.running) scope.push(`<span class="b-progress">Prüfung läuft noch (${fmtInt(b.counts.done)} von ${fmtInt(allN)})</span>`);
+    return scope.join(" · ");
+  }
+
   function renderAnalysis(b) {
     b.an.lastRender = performance.now();
     const d = b.anData = computeAnalysis(b);
     b.an.tables = {};
-    const t = d.total, allN = b.items.length;
-    const scope = [`<b>${fmtInt(d.list.length)}</b> ${d.list.length === 1 ? "Datei" : "Dateien"} ausgewertet`];
-    if (b.filterFn) scope.push(`<span class="an-filtered">Listenfilter aktiv: ${fmtInt(d.all.length)} von ${fmtInt(allN)} Dateien</span> <button class="btn small" id="an-clear">Filter zurücksetzen</button>`);
-    if (d.dupSkipped) scope.push(`${fmtInt(d.dupSkipped)} ${d.dupSkipped === 1 ? "doppelte Datei" : "doppelte Dateien"} nicht mitgezählt`);
-    if (b.running) scope.push(`<span class="b-progress">Prüfung läuft noch (${fmtInt(b.counts.done)} von ${fmtInt(allN)})</span>`);
-    $("#an-scope").innerHTML = scope.join(" · ");
+    const t = d.total;
+    $("#an-scope").innerHTML = anScopeLine(b, d);
 
     if (!d.all.length) {
       $("#an-body").innerHTML = `<div class="card"><div class="b-wait">Noch keine geprüften Dateien${b.filterFn ? " für diesen Filter" : ""}.</div></div>`;
@@ -2361,11 +2378,15 @@
     window.scrollTo({ top: 0, behavior: "instant" });
   }
 
-  // Firma oder Regel in der Liste zeigen: Spaltenfilter bzw. Regelfilter setzen, zur Liste
+  // Firma, Regel oder Fehlergruppe in der Liste zeigen: Filter setzen, zur Liste
   function anShowInList(b, kind, r) {
-    if (kind === "firms" || kind === "fmtfirms") b.view.firm = { label: r.name, nrs: r.nrs };
-    else if (kind === "reasons") b.view.rule = r.code;
+    if (kind === "firms" || kind === "fmtfirms") b.view.firm = { kind: "Firma", label: r.name, nrs: r.nrs };
+    else if (kind === "reasons" || kind === "notes" || kind === "ruletime") b.view.rule = r.code;
+    else if (kind === "clusters") b.view.firm = { kind: "Fehlergruppe", label: r.codes.join(" + "), nrs: r.nrs };
     else return;
+    anGoList(b);
+  }
+  function anGoList(b) {
     b.filterFn = compileFilter(b.view);
     b.view.page = 0;
     b.dirty = true;
@@ -2373,9 +2394,13 @@
     go("#/liste");
   }
 
+  // Die sichtbare der beiden Seiten neu zeichnen
+  const anRerender = (b) => { if (!el.errorsView.hidden) renderErrors(b); else renderAnalysis(b); };
+
   function wireAnalysis() {
     const body = $("#an-body");
-    body.addEventListener("click", (e) => {
+    // Tabellen (Sortieren, weitere Zeilen, CSV, Klick auf Zeilen, Umstufen) auf beiden Seiten gleich
+    for (const page of [body, $("#fe-body"), $("#an-scope"), $("#fe-scope")]) page.addEventListener("click", (e) => {
       const b = state.batch;
       if (!b) return;
       if (rejectClick(e)) return;   // Zurückweisungsgrund umstufen; rejectApplied zeichnet neu
@@ -2388,14 +2413,14 @@
         // erster Klick: Zahlen absteigend, Texte aufsteigend; dann umkehren
         const firstDir = tbl && tbl.cols[idx].r ? -1 : 1;
         b.an.sort[key] = cur && cur.i === idx ? { i: idx, dir: -cur.dir } : { i: idx, dir: firstDir };
-        if (key === "firms") renderFirms(b); else renderAnalysis(b);
+        if (key === "firms") renderFirms(b); else anRerender(b);
         return;
       }
       const more = e.target.closest("[data-an-more]");
       if (more) {
         const key = more.dataset.anMore;
         b.an.limit[key] = (b.an.limit[key] || AN_LIMIT) + AN_LIMIT;
-        if (key === "firms") renderFirms(b); else renderAnalysis(b);
+        if (key === "firms") renderFirms(b); else anRerender(b);
         return;
       }
       const csv = e.target.closest("[data-an-csv]");
@@ -2415,7 +2440,7 @@
         renderFirms(b);
         return;
       }
-      if (e.target.closest("#an-clear")) { clearFilters(b); renderAnalysis(b); return; }
+      if (e.target.closest(".an-clear")) { clearFilters(b); anRerender(b); return; }
       const row = e.target.closest("tr[data-an-row]");
       if (row && !e.target.closest("a, button")) {
         const [key, i] = row.dataset.anRow.split(":");
@@ -2470,6 +2495,482 @@
   }
   let anTypingTimer = 0;
   const debouncedAn = (fn) => { clearTimeout(anTypingTimer); anTypingTimer = setTimeout(fn, 200); };
+
+  /* ---------------------- Fehleranalyse (#/fehler) ---------------------- */
+
+  /* Statistiken zu den Meldungen der Validatoren, über dieselben Rechnungen wie die Auswertung
+     (Listenfilter, Duplikate). Gezählt werden geprüfte Rechnungen (angenommen, abgelehnt, nicht geprüft);
+     reine PDFs und nicht lesbare Dateien haben keine Meldungen. Regelcodes, Schweregrad und Szenario hat
+     jede Zeile; Hinweise, Meldungstexte und Fehlerstellen (XPath) nur, wenn die Meldungen vorliegen
+     (in diesem Browser geprüft oder "…-meldungen.json" importiert). */
+
+  const RULE_GROUPS = [
+    ["schema", "Schema (XSD)", "Die Datei verletzt das XML-Schema: Formatfehler", /^cvc-/i],
+    ["ferd", "ZUGFeRD/Factur-X (FeRD)", "Regeln der FeRD-Prüfung für EXTENDED und BASIC", /^(BR-FX|FX-)/i],
+    ["de", "XRechnung national (BR-DE)", "Nationale Regeln der XRechnung-CIUS", /^BR-DEX?-/i],
+    ["co", "Berechnungen und Bedingungen (BR-CO)", "Summen, Steuerbeträge und Abhängigkeiten zwischen Feldern", /^BR-CO-/i],
+    ["cl", "Codelisten (BR-CL)", "Codes, die in der vorgeschriebenen Codeliste fehlen", /^BR-CL-/i],
+    ["vat", "Umsatzsteuer-Kategorien (BR-S, BR-Z, BR-AE …)", "Regeln je Umsatzsteuer-Kategorie (Normalsatz, Nullsatz, Reverse Charge …)", /^BR-(S|Z|E|AE|IC|G|O|IG|IP|B)-/i],
+    ["core", "EN 16931 Kernregeln (BR-01 …, BR-DEC)", "Pflichtfelder und Nachkommastellen der EN 16931", /^BR-(\d|DEC)/i],
+    ["syntax", "Syntaxregeln (CII-SR, UBL-SR …)", "Regeln der jeweiligen Syntax (CII oder UBL)", /^(CII|UBL)-/i],
+    ["peppol", "Peppol", "Regeln aus Peppol BIS, die in der EN-16931-Prüfung mitlaufen", /^PEPPOL-/i],
+  ];
+  const ruleGroup = (code) => RULE_GROUPS.find((g) => g[3].test(code)) || ["other", "Sonstige", "Regeln ohne erkennbare Gruppe oder Meldungen ohne Code", null];
+  const SEV_ORDER = { error: 0, warning: 1, information: 2 };
+  const HEAT_SIZES = [10, 15, 25, 40];
+  const TREND_WIN = 3;   // Verlauf je Regel: die letzten 3 Monate gegen die Zeit davor
+  const RULE_TRENDS = {
+    up: ["steigend", "In den letzten 3 Monaten deutlich häufiger als davor"],
+    down: ["fallend", "In den letzten 3 Monaten deutlich seltener als davor"],
+    new: ["neu", "Erst in den letzten 3 Monaten aufgetreten"],
+    gone: ["verschwunden", "In den letzten 3 Monaten nicht mehr aufgetreten"],
+    flat: ["gleichbleibend", "Etwa gleich häufig"],
+    short: ["–", "Zu kurzer Zeitraum (weniger als 4 Monate)"],
+  };
+
+  // XPath ohne Namensräume und Indizes: /…/SellerTradeParty/SpecifiedTaxRegistration/ID
+  function normPath(p) {
+    if (!p) return "";
+    if (/^\s*Zeile\b/i.test(p)) return "(Schemafehler: nur Zeile und Spalte)";   // Schemameldungen nennen keinen XPath
+    const parts = String(p).replace(/Q\{[^}]*\}/g, "").replace(/\[[^\]]*\]/g, "").split("/")
+      .map((s) => s.replace(/^\*:/, "").replace(/^[A-Za-z][\w.-]*:(?=[A-Za-z])/, "")).filter(Boolean);
+    // Wurzel und Transaktion sind in jeder Rechnung gleich
+    while (parts.length && /^(CrossIndustryInvoice|Invoice|CreditNote|SupplyChainTradeTransaction)$/.test(parts[0])) parts.shift();
+    return parts.length ? parts.join("/") : "(ganze Rechnung)";
+  }
+  const msgLabel = (m) => shortText(m.t).replace(/\s+/g, " ").trim();
+
+  function computeErrors(b) {
+    const { all, list, dupSkipped, firmKey, firmNrs } = anScope(b);
+    // geprüfte Rechnungen: mit Regelprüfung oder "nicht geprüft" (für die Szenario-Tabelle)
+    const checked = list.filter((it) => it.status === "done" && it.cls !== "none");
+    const validated = checked.filter((it) => it.cls !== "warn");
+    const withMsgs = checked.filter((it) => it.msgs).length;
+    const firmNames = new Map();
+    for (const it of list) {
+      const k = firmKey(it);
+      if (!k || !it.seller) continue;
+      const m = firmNames.get(k) || firmNames.set(k, new Map()).get(k);
+      m.set(it.seller, (m.get(it.seller) || 0) + 1);
+    }
+    const firmName = (k) => [...(firmNames.get(k) || [])].sort((x, y) => y[1] - x[1])[0]?.[0] || k.slice(2);
+    const label = (code) => b.rules.get(code)?.label || "";
+
+    // Fehlercodes je Rechnung (einmal je Code) und Regelstatistik
+    const errSets = new Map();   // it -> Set der Fehlercodes
+    const ruleFiles = new Map(); // Fehlercode -> Anzahl Rechnungen
+    for (const it of validated) {
+      const s = new Set(itemErrorCodes(it));
+      errSets.set(it, s);
+      for (const c of s) ruleFiles.set(c, (ruleFiles.get(c) || 0) + 1);
+    }
+
+    // 1. Regelgruppen (Fehler und Warnungen)
+    const groups = new Map();
+    for (const it of validated) {
+      const k = firmKey(it), seen = new Map();   // Gruppe -> { err, warn, rej }
+      for (const c of it.codes || []) {
+        const g = ruleGroup(c.code);
+        let gr = groups.get(g[0]);
+        if (!gr) groups.set(g[0], gr = { key: g[0], name: g[1], tip: g[2], rules: new Set(), errFiles: 0, rejFiles: 0, tolFiles: 0, warnFiles: 0, firms: new Set(), count: 0 });
+        gr.rules.add(c.code);
+        gr.count += c.count;
+        const sv = seen.get(gr) || seen.set(gr, { err: false, warn: false, rej: false }).get(gr);
+        if (c.severity === "error") { sv.err = true; if (isRejectCode(c.code)) sv.rej = true; } else sv.warn = true;
+      }
+      for (const [gr, sv] of seen) {
+        if (sv.err) { gr.errFiles++; if (sv.rej) gr.rejFiles++; else gr.tolFiles++; if (k) gr.firms.add(k); }
+        if (sv.warn) gr.warnFiles++;
+      }
+    }
+
+    // 2. Warnungen und Hinweise (Hinweise nur aus den Meldungen)
+    const notes = new Map();
+    const addNote = (code, sev, lbl, it, k, n) => {
+      const key = sev + "\u0000" + code;
+      let r = notes.get(key);
+      if (!r) notes.set(key, r = { code, sev, label: lbl, files: 0, firms: new Set(), count: 0 });
+      r.files++;
+      r.count += n;
+      if (k) r.firms.add(k);
+    };
+    for (const it of validated) {
+      const k = firmKey(it);
+      for (const c of it.codes || []) if (c.severity === "warning") addNote(c.code, "warning", label(c.code), it, k, c.count);
+      if (!it.msgs) continue;
+      const infos = new Map();
+      for (const m of it.msgs) {
+        if (m.s !== "information") continue;
+        const code = ruleKey(m.c, m.t), x = infos.get(code);
+        if (x) x.n++; else infos.set(code, { n: 1, lbl: msgLabel(m) });
+      }
+      for (const [code, x] of infos) addNote(code, "information", x.lbl, it, k, x.n);
+    }
+
+    // 3. Regel × Firma (Fehler, auf Wunsch mit Warnungen)
+    const heatSev = b.fe.heatWarn ? (c) => true : (c) => c.severity === "error";
+    const cell = new Map(), heatRule = new Map(), heatFirm = new Map(), firmChecked = new Map();
+    for (const it of validated) {
+      const k = firmKey(it);
+      if (!k) continue;
+      firmChecked.set(k, (firmChecked.get(k) || 0) + 1);
+      let any = false;
+      for (const c of it.codes || []) {
+        if (!heatSev(c)) continue;
+        any = true;
+        heatRule.set(c.code, (heatRule.get(c.code) || 0) + 1);
+        const ck = k + "\u0000" + c.code;
+        cell.set(ck, (cell.get(ck) || 0) + 1);
+      }
+      if (any) heatFirm.set(k, (heatFirm.get(k) || 0) + 1);
+    }
+    const heat = { cell, firmChecked, firmNrs, firmName,
+      rules: [...heatRule].sort((x, y) => y[1] - x[1] || COLL.compare(x[0], y[0])).map(([c]) => c),
+      firms: [...heatFirm].sort((x, y) => y[1] - x[1] || COLL.compare(firmName(x[0]), firmName(y[0]))).map(([k]) => k) };
+
+    // 4. Gemeinsame Fehler: Paare und Gruppen (Übereinstimmung = gemeinsam / mindestens eine der beiden)
+    const pairN = new Map();
+    for (const s of errSets.values()) {
+      const cs = [...s].sort();
+      for (let i = 0; i < cs.length; i++) for (let j = i + 1; j < cs.length; j++) {
+        const pk = cs[i] + "\u0000" + cs[j];
+        pairN.set(pk, (pairN.get(pk) || 0) + 1);
+      }
+    }
+    const pairs = [];
+    for (const [pk, n] of pairN) {
+      if (n < 2) continue;
+      const [a, c] = pk.split("\u0000"), na = ruleFiles.get(a), nc = ruleFiles.get(c);
+      pairs.push({ a, c, n, na, nc, ab: n / na, ba: n / nc, jac: n / (na + nc - n) });
+    }
+    // Gruppen: Paare mit Übereinstimmung ab 80 % verbinden
+    const par = new Map();
+    const fnd = (x) => { while (par.get(x) !== x) { par.set(x, par.get(par.get(x))); x = par.get(x); } return x; };
+    for (const p of pairs) {
+      if (p.jac < 0.8) continue;
+      for (const x of [p.a, p.c]) if (!par.has(x)) par.set(x, x);
+      const r1 = fnd(p.a), r2 = fnd(p.c);
+      if (r1 !== r2) par.set(r2, r1);
+    }
+    const clusterOf = new Map();
+    for (const x of par.keys()) {
+      const r = fnd(x);
+      if (!clusterOf.has(r)) clusterOf.set(r, []);
+      clusterOf.get(r).push(x);
+    }
+    const clusters = [...clusterOf.values()].filter((cs) => cs.length > 1).map((cs) => {
+      cs.sort(COLL.compare);
+      let allN = 0, anyN = 0;
+      const firms = new Set(), nrs = new Set();
+      for (const [it, s] of errSets) {
+        const hits = cs.filter((c) => s.has(c)).length;
+        if (!hits) continue;
+        anyN++;
+        if (hits === cs.length) { allN++; nrs.add(it.nr); const k = firmKey(it); if (k) firms.add(k); }
+      }
+      return { codes: cs, allN, anyN, share: allN / anyN, firms, nrs, rej: cs.filter(isRejectCode).length };
+    });
+
+    // 5. Verlauf je Regel: Rechnungen mit dem Fehler je Monat
+    const monthN = new Map(), ruleMonth = new Map();
+    for (const [it, s] of errSets) {
+      const d = normDate(it.issueDate);
+      if (!d) continue;
+      const ym = d.slice(0, 7);
+      monthN.set(ym, (monthN.get(ym) || 0) + 1);
+      for (const c of s) {
+        const m = ruleMonth.get(c) || ruleMonth.set(c, new Map()).get(c);
+        m.set(ym, (m.get(ym) || 0) + 1);
+      }
+    }
+    let months = [...monthN.keys()].sort();
+    if (months.length > 1) {   // lückenlos, höchstens 20 Jahre
+      const [y0, m0] = months[0].split("-").map(Number), [y1, m1] = months[months.length - 1].split("-").map(Number);
+      const span = (y1 - y0) * 12 + (m1 - m0) + 1;
+      if (span <= 240) months = Array.from({ length: span }, (_, i) => `${y0 + Math.floor((m0 - 1 + i) / 12)}-${String(((m0 - 1 + i) % 12) + 1).padStart(2, "0")}`);
+    }
+    const win = months.slice(-TREND_WIN), prev = months.slice(0, -TREND_WIN);
+    const sumOf = (m, ms) => ms.reduce((s, ym) => s + (m.get(ym) || 0), 0);
+    const nOf = (ms) => ms.reduce((s, ym) => s + (monthN.get(ym) || 0), 0);
+    const nWin = nOf(win), nPrev = nOf(prev);
+    const ruleTime = [...ruleMonth].map(([code, m]) => {
+      const total = sumOf(m, months), inWin = sumOf(m, win), inPrev = sumOf(m, prev);
+      const sw = nWin ? inWin / nWin : 0, sp = nPrev ? inPrev / nPrev : 0;
+      let trend = "flat";
+      if (months.length < TREND_WIN + 1 || !nWin || !nPrev) trend = "short";
+      else if (!inPrev && inWin) trend = "new";
+      else if (inPrev && !inWin) trend = "gone";
+      else if (sw >= sp + 0.05 && sw >= sp * 1.5) trend = "up";
+      else if (sw <= sp - 0.05 && sw <= sp / 1.5) trend = "down";
+      const seen = months.filter((ym) => m.get(ym));
+      return { code, label: label(code), m, total, sw, sp, trend, first: seen[0], last: seen[seen.length - 1] };
+    });
+
+    // 6. Nach Prüfszenario
+    const scen = new Map();
+    for (const it of checked) {
+      const key = it.scenario || (it.cls === "warn" ? "(kein Prüfszenario)" : "(unbekannt)");
+      let r = scen.get(key);
+      if (!r) scen.set(key, r = { name: key, n: 0, withErr: 0, acc: 0, rej: 0, np: 0, errs: 0, warns: 0, rules: new Map() });
+      r.n++;
+      r[anCat(it)]++;
+      r.errs += it.errors || 0;
+      r.warns += it.warnings || 0;
+      const s = errSets.get(it);
+      if (s?.size) { r.withErr++; for (const c of s) r.rules.set(c, (r.rules.get(c) || 0) + 1); }
+    }
+
+    // 7. Fehlerstellen (nur mit Meldungen)
+    const paths = new Map();
+    for (const it of validated) {
+      if (!it.msgs) continue;
+      const k = firmKey(it), seen = new Set();
+      for (const m of it.msgs) {
+        if (m.s !== "error" && m.s !== "warning") continue;
+        const p = normPath(m.p) || "(ohne Pfad)";
+        let r = paths.get(p);
+        if (!r) paths.set(p, r = { path: p, errFiles: 0, warnFiles: 0, firms: new Set(), rules: new Map(), count: 0 });
+        r.count++;
+        const code = ruleKey(m.c, m.t);
+        r.rules.set(code, (r.rules.get(code) || 0) + 1);
+        const sk = p + "\u0000" + m.s;
+        if (seen.has(sk)) continue;
+        seen.add(sk);
+        if (m.s === "error") r.errFiles++; else r.warnFiles++;
+        if (k) r.firms.add(k);
+      }
+    }
+
+    return { all, list, dupSkipped, checked, validated, withMsgs, groups: [...groups.values()], notes: [...notes.values()],
+      heat, pairs, clusters, months, ruleTime, nWin, nPrev, scen: [...scen.values()], paths: [...paths.values()] };
+  }
+
+  const topRules = (m, n = 5) => [...m].sort((x, y) => y[1] - x[1] || COLL.compare(x[0], y[0])).slice(0, n).map(([c, k]) => `${c} (${k})`).join(", ");
+  const sevBadge = (s) => `<span class="fe-sev ${s}">${esc(SEV_LABEL[s])}</span>`;
+  const codeBadge = (c, sev = "error") => `<span class="br-code sev-${sev}">${esc(c)}</span>`;
+  const pctCol = (h, f, title) => ({ h, title, r: true, html: (r) => fmtPct(f(r)), csv: (r) => csvPct(f(r)), sort: (r) => f(r) });
+  const setCol = (h, k, title) => ({ h, title, r: true, html: (r) => fmtInt(r[k].size), csv: (r) => r[k].size, sort: (r) => r[k].size });
+
+  // Zellfarbe: eine Farbe (Akzent), hell nach dunkel; ab etwa der Hälfte weiße Schrift
+  const heatStyle = (v, max) => {
+    if (!v) return "";
+    const a = 0.12 + 0.78 * (v / Math.max(1, max));
+    return `background: rgba(27, 77, 158, ${a.toFixed(2)});${a > 0.5 ? " color: #fff;" : ""}`;
+  };
+
+  function renderErrors(b) {
+    b.fe.lastRender = performance.now();
+    const d = b.feData = computeErrors(b);
+    $("#fe-scope").innerHTML = anScopeLine(b, d);
+    if (!d.checked.length) {
+      $("#fe-body").innerHTML = `<div class="card"><div class="b-wait">Noch keine geprüften Rechnungen${b.filterFn ? " für diesen Filter" : ""}.</div></div>`;
+      return;
+    }
+    const v = d.validated.length;
+    const msgNote = d.withMsgs < d.checked.length
+      ? ` <b>Nur ${fmtInt(d.withMsgs)} von ${fmtInt(d.checked.length)} Rechnungen haben Meldungen</b> (nach einem Import ohne „…-meldungen.json“ fehlen sie).` : "";
+    const html = [];
+
+    // 1. Regelgruppen
+    html.push(anCard("Fehler nach Regelgruppe", csvBtn("groups"), anTable(b, "groups", [
+      { h: "Regelgruppe", html: (r) => `<span title="${esc(r.tip)}">${esc(r.name)}</span>`, csv: (r) => csvText(r.name), sort: (r) => r.name },
+      { h: "Regeln", r: true, title: "Verschiedene Regeln dieser Gruppe mit Fehler oder Warnung", html: (r) => `<span title="${esc([...r.rules].sort(COLL.compare).join(", "))}">${fmtInt(r.rules.size)}</span>`,
+        csv: (r) => r.rules.size, sort: (r) => r.rules.size },
+      intCol("Rechnungen mit Fehler", "errFiles"),
+      pctCol("Anteil", (r) => (v ? r.errFiles / v : null), "Anteil an den geprüften Rechnungen"),
+      intCol("davon Zurückweisungsgrund", "rejFiles", "Mindestens ein Fehler der Gruppe steht auf der Liste der Zurückweisungsgründe"),
+      intCol("nur tolerierte", "tolFiles", "Fehler der Gruppe vorhanden, aber keiner davon ist Zurückweisungsgrund"),
+      intCol("Rechnungen mit Warnung", "warnFiles"),
+      setCol("Firmen", "firms", "Firmen mit Fehlern dieser Gruppe"),
+      intCol("Vorkommen", "count", "Fehler und Warnungen insgesamt"),
+      { h: "Regeln (Liste)", csvOnly: true, csv: (r) => csvText([...r.rules].sort(COLL.compare).join(", ")), html: () => "", sort: () => null },
+    ], d.groups, { sort: { i: 2, dir: -1 }, file: "fehler-regelgruppen", empty: "Keine Fehler oder Warnungen." }),
+    `Herkunft der Regeln: Schemafehler kommen aus der XSD-Prüfung, alle anderen aus den Schematron-Regeln. Bezugsgröße sind die
+     ${fmtInt(v)} Rechnungen mit Regelprüfung. Der Tooltip bei „Regeln“ nennt die Codes.`));
+
+    // 2. Warnungen und Hinweise
+    const sevs = b.fe.noteSev;
+    const notes = d.notes.filter((r) => sevs.has(r.sev));
+    const chip = (s, l) => `<button class="btn small${sevs.has(s) ? " active" : ""}" data-fe-sev="${s}">${l} <span class="an-chip-n">${fmtInt(d.notes.filter((r) => r.sev === s).length)}</span></button>`;
+    html.push(anCard("Warnungen und Hinweise", csvBtn("notes"),
+      `<div class="an-toolbar"><div class="an-chips">${chip("warning", "Warnungen")}${chip("information", "Hinweise")}</div></div>` + anTable(b, "notes", [
+        { h: "Regel", html: (r) => codeBadge(r.code, r.sev), csv: (r) => csvText(r.code), sort: (r) => r.code },
+        { h: "Schweregrad", html: (r) => sevBadge(r.sev), csv: (r) => SEV_LABEL[r.sev], sort: (r) => SEV_ORDER[r.sev] },
+        { h: "Meldung", cls: "br-label", html: (r) => `<span title="${esc(r.label)}">${esc(r.label)}</span>`, csv: (r) => csvText(r.label), sort: (r) => r.label },
+        intCol("Rechnungen", "files"), pctCol("Anteil", (r) => (v ? r.files / v : null)), setCol("Firmen", "firms"), intCol("Vorkommen", "count"),
+      ], notes, { sort: { i: 3, dir: -1 }, click: true, file: "warnungen-hinweise", empty: "Keine Warnungen oder Hinweise für diese Auswahl.",
+        rowTitle: () => "Klick zeigt die Rechnungen mit dieser Meldung in der Liste" }),
+      `Warnungen und Hinweise machen eine Rechnung nie „nicht konform“, zeigen aber, was Lieferanten verbessern könnten.
+       Hinweise stehen nur in den Meldungen.${msgNote}`));
+
+    // 3. Regel × Firma
+    html.push(anCard("Regel × Firma", csvBtn("heat"), heatHtml(b, d.heat),
+      `Je Zelle die Zahl der Rechnungen der Firma mit dieser Regel; je dunkler, desto mehr. Zeilen: die Firmen mit den meisten betroffenen Rechnungen,
+       Spalten: die häufigsten Regeln. Klick auf eine Zelle zeigt die Rechnungen in der Liste. Das CSV enthält alle Firmen und Regeln.`));
+
+    // 4. Gemeinsame Fehler
+    html.push(anCard("Fehler, die zusammen auftreten", csvBtn("clusters", "CSV Gruppen") + csvBtn("pairs", "CSV Paare"),
+      `<h4 class="an-sub">Gruppen</h4>` + anTable(b, "clusters", [
+        { h: "Regeln", cls: "fe-codes", html: (r) => r.codes.map((c) => `<span title="${esc(b.rules.get(c)?.label || "")}">${codeBadge(c)}</span>`).join(" "),
+          csv: (r) => csvText(r.codes.join(" + ")), sort: (r) => r.codes.length },
+        intCol("Rechnungen mit allen", "allN"), intCol("mit mindestens einer", "anyN"),
+        pctCol("Übereinstimmung", (r) => r.share, "Rechnungen mit allen Regeln / Rechnungen mit mindestens einer"),
+        setCol("Firmen", "firms"),
+        { h: "Zurückweisungsgründe", r: true, title: "Wie viele der Regeln auf der Liste der Zurückweisungsgründe stehen", html: (r) => `${r.rej} von ${r.codes.length}`, csv: (r) => r.rej, sort: (r) => r.rej },
+      ], d.clusters, { sort: { i: 1, dir: -1 }, click: true, file: "fehler-gruppen", empty: "Keine Regeln, die regelmäßig zusammen auftreten.",
+        rowTitle: () => "Klick zeigt die Rechnungen mit allen Regeln der Gruppe in der Liste" })
+      + `<h4 class="an-sub">Paare</h4>` + anTable(b, "pairs", [
+        { h: "Regel A", html: (r) => codeBadge(r.a), csv: (r) => csvText(r.a), sort: (r) => r.a },
+        { h: "Regel B", html: (r) => codeBadge(r.c), csv: (r) => csvText(r.c), sort: (r) => r.c },
+        intCol("gemeinsam", "n", "Rechnungen mit beiden Fehlern"), intCol("A gesamt", "na"), intCol("B gesamt", "nc"),
+        pctCol("B bei A", (r) => r.ab, "Anteil der Rechnungen mit A, die auch B haben"),
+        pctCol("A bei B", (r) => r.ba, "Anteil der Rechnungen mit B, die auch A haben"),
+        pctCol("Übereinstimmung", (r) => r.jac, "gemeinsam / mindestens einer der beiden"),
+      ], d.pairs, { sort: { i: 2, dir: -1 }, file: "fehler-paare", empty: "Keine zwei Fehler kommen in mindestens zwei Rechnungen gemeinsam vor." }),
+      `Viele Fehler haben eine gemeinsame Ursache: Ein falscher Steuerbetrag verletzt z. B. BR-CO-14, BR-CO-17 und BR-S-09 zugleich.
+       <b>Gruppen</b> verbinden Regeln, deren Paare zu mindestens 80 % übereinstimmen; <b>Paare</b> zeigt alle Fehlerpaare, die in mindestens
+       zwei Rechnungen gemeinsam vorkommen. Gezählt werden nur Fehler, keine Warnungen.`));
+
+    // 5. Verlauf je Regel
+    const mcols = d.months.map((ym) => ({ h: fmtMonth(ym).replace("/20", "/"), title: fmtMonth(ym), r: true,
+      html: (r) => (r.m.get(ym) ? fmtInt(r.m.get(ym)) : ""), csv: (r) => r.m.get(ym) || 0, sort: (r) => r.m.get(ym) || 0,
+      style: (r) => heatStyle(r.m.get(ym) || 0, Math.max(...r.m.values())) }));
+    const rtFilter = b.fe.ruleTrend;
+    const rtRows = d.ruleTime.filter((r) => !rtFilter || r.trend === rtFilter);
+    const rtChips = Object.entries(RULE_TRENDS).filter(([k]) => k !== "short").map(([k, [l, tip]]) =>
+      `<button class="btn small an-chip${rtFilter === k ? " active" : ""}" data-fe-rt="${k}" title="${esc(tip)}">${esc(l)} <span class="an-chip-n">${fmtInt(d.ruleTime.filter((r) => r.trend === k).length)}</span></button>`).join("");
+    html.push(anCard("Verlauf je Regel", csvBtn("ruletime"),
+      d.months.length ? `<div class="an-toolbar"><div class="an-chips">${rtChips}</div></div>` + anTable(b, "ruletime", [
+        { h: "Regel", html: (r) => `<span title="${esc(r.label)}">${codeBadge(r.code)}</span>`, csv: (r) => csvText(r.code), sort: (r) => r.code },
+        { h: "Tendenz", html: (r) => `<span class="fe-rt ${r.trend}" title="${esc(RULE_TRENDS[r.trend][1])}">${esc(RULE_TRENDS[r.trend][0])}</span>`,
+          csv: (r) => csvText(RULE_TRENDS[r.trend][0]), sort: (r) => ["up", "new", "flat", "down", "gone", "short"].indexOf(r.trend) },
+        pctCol(`Anteil davor`, (r) => (d.nPrev ? r.sp : null), "Anteil der geprüften Rechnungen mit diesem Fehler vor den letzten 3 Monaten"),
+        pctCol(`Anteil letzte ${TREND_WIN} Mon.`, (r) => (d.nWin ? r.sw : null), "Anteil der geprüften Rechnungen mit diesem Fehler in den letzten 3 Monaten"),
+        intCol("Gesamt", "total"),
+        ...mcols,
+        { h: "Meldung", csvOnly: true, csv: (r) => csvText(r.label), html: () => "", sort: () => null },
+      ], rtRows, { sort: { i: 4, dir: -1 }, click: true, file: "fehler-verlauf", empty: "Keine Regel mit dieser Tendenz.",
+        rowTitle: () => "Klick zeigt die Rechnungen mit diesem Fehler in der Liste" }) : `<div class="b-wait">Keine Rechnung mit Rechnungsdatum.</div>`,
+      `Rechnungen mit dem Fehler je Monat nach Rechnungsdatum. <b>Tendenz</b> vergleicht den Anteil der Rechnungen mit dem Fehler in den letzten
+       ${TREND_WIN} Monaten mit der Zeit davor: „steigend“ bzw. „fallend“ ab 5 Prozentpunkten und dem 1,5-Fachen; „neu“ und „verschwunden“,
+       wenn der Fehler nur in einem der beiden Zeiträume vorkommt.`));
+
+    // 6. Nach Prüfszenario
+    html.push(anCard("Nach Prüfszenario", csvBtn("scen"), anTable(b, "scen", [
+      { h: "Prüfszenario", html: (r) => esc(r.name), csv: (r) => csvText(r.name), sort: (r) => r.name },
+      intCol("Rechnungen", "n"), intCol("mit Fehlern", "withErr"),
+      pctCol("Fehlerquote", (r) => (r.n - r.np ? r.withErr / (r.n - r.np) : null), "Rechnungen mit mindestens einem Fehler / geprüfte Rechnungen"),
+      intCol("angenommen", "acc"), intCol("abgelehnt", "rej"), quoteCol,
+      { h: "Ø Fehler", r: true, title: "Fehlermeldungen je Rechnung", html: (r) => (r.n ? (r.errs / r.n).toLocaleString("de-DE", { maximumFractionDigits: 1 }) : "–"),
+        csv: (r) => (r.n ? (r.errs / r.n).toFixed(1).replace(".", ",") : ""), sort: (r) => (r.n ? r.errs / r.n : null) },
+      { h: "Ø Warnungen", r: true, html: (r) => (r.n ? (r.warns / r.n).toLocaleString("de-DE", { maximumFractionDigits: 1 }) : "–"),
+        csv: (r) => (r.n ? (r.warns / r.n).toFixed(1).replace(".", ",") : ""), sort: (r) => (r.n ? r.warns / r.n : null) },
+      { h: "Häufigste Fehler", cls: "an-codes", html: (r) => esc(topRules(r.rules) || "–"), csv: (r) => csvText(topRules(r.rules, 20)), sort: (r) => r.rules.size },
+    ], d.scen, { sort: { i: 1, dir: -1 }, file: "fehler-szenarien" }),
+    `Welcher Validator welche Rechnung geprüft hat: XRechnung und EN 16931 mit der KoSIT-Konfiguration, ZUGFeRD/Factur-X EXTENDED und BASIC
+     mit den FeRD-Regeln. „(kein Prüfszenario)“ sind nicht geprüfte Rechnungen, z. B. ZUGFeRD MINIMUM.`));
+
+    // 7. Fehlerstellen
+    const pathEl = (p) => p.split("/").slice(-3).join(" / ");
+    html.push(anCard("Fehlerstellen", csvBtn("paths"), anTable(b, "paths", [
+      { h: "Element", html: (r) => `<span class="fe-path" title="${esc(r.path)}">${esc(pathEl(r.path))}</span>`, csv: (r) => csvText(pathEl(r.path)), sort: (r) => pathEl(r.path) },
+      { h: "Pfad", csvOnly: true, csv: (r) => csvText(r.path), html: () => "", sort: (r) => r.path },
+      intCol("Rechnungen mit Fehler", "errFiles"), intCol("mit Warnung", "warnFiles"), setCol("Firmen", "firms"),
+      { h: "Regeln", cls: "an-codes", html: (r) => esc(topRules(r.rules)), csv: (r) => csvText(topRules(r.rules, 50)), sort: (r) => r.rules.size },
+      intCol("Vorkommen", "count"),
+    ], d.paths, { sort: { i: 2, dir: -1 }, file: "fehlerstellen", empty: d.withMsgs ? "Keine Fehler oder Warnungen." : "Keine Meldungen vorhanden (Import ohne „…-meldungen.json“)." }),
+    `Die Elemente, an denen Fehler und Warnungen gemeldet werden: der XPath aus dem Prüfbericht ohne Namensräume und Positionen, sodass
+     z. B. alle Rechnungspositionen zusammenfallen. Angezeigt sind die letzten drei Elemente, der Tooltip und das CSV nennen den ganzen Pfad.
+     Schemafehler nennen keinen Pfad, nur Zeile und Spalte; Regeln, die die Rechnung als Ganzes prüfen (z. B. BR-DE-15), stehen unter
+     „(ganze Rechnung)“.${msgNote}`));
+
+    $("#fe-body").innerHTML = html.join("");
+  }
+
+  function heatHtml(b, h) {
+    const nR = b.fe.heatSize, rules = h.rules.slice(0, nR), firms = h.firms.slice(0, nR);
+    b.fe.heat = { rules, firms, h };
+    // CSV: alle Paare Firma/Regel (lang), für Pivot-Tabellen
+    const rows = [];
+    for (const k of h.firms) for (const c of h.rules) { const n = h.cell.get(k + "\u0000" + c); if (n) rows.push({ k, c, n }); }
+    b.an.tables.heat = { name: "regel-firma", rows, cols: [
+      { h: "Firma", csv: (r) => csvText(h.firmName(r.k)) }, { h: "Regel", csv: (r) => csvText(r.c) },
+      { h: "Rechnungen mit Regel", csv: (r) => r.n }, { h: "Rechnungen der Firma (geprüft)", csv: (r) => h.firmChecked.get(r.k) || 0 },
+      { h: "Schweregrad", csv: (r) => SEV_LABEL[b.rules.get(r.c)?.severity] || "" }] };
+    const controls = `<div class="an-toolbar"><label class="br-opt"><input type="checkbox" id="fe-heat-warn"${b.fe.heatWarn ? " checked" : ""}> Warnungen einbeziehen</label>
+      <label class="br-opt">Größe <select id="fe-heat-size">${HEAT_SIZES.map((n) => `<option${n === nR ? " selected" : ""}>${n}</option>`).join("")}</select> Regeln × Firmen</label></div>`;
+    if (!rules.length) return controls + `<div class="b-wait">Keine Fehler${b.fe.heatWarn ? " oder Warnungen" : ""}.</div>`;
+    let max = 1;
+    for (const k of firms) for (const c of rules) max = Math.max(max, h.cell.get(k + "\u0000" + c) || 0);
+    const head = `<tr><th class="fe-heat-corner">Firma <span class="fe-heat-n">geprüft</span></th>${rules.map((c) =>
+      `<th class="fe-heat-col" title="${esc(c + (b.rules.get(c)?.label ? "\n" + b.rules.get(c).label : ""))}"><span>${esc(c)}</span></th>`).join("")}</tr>`;
+    const body = firms.map((k, fi) => `<tr><th class="fe-heat-row" title="${esc(h.firmName(k))}">${esc(h.firmName(k))} <span class="fe-heat-n">${fmtInt(h.firmChecked.get(k))}</span></th>${
+      rules.map((c, ri) => {
+        const n = h.cell.get(k + "\u0000" + c) || 0;
+        return `<td class="fe-heat-cell${n ? " on" : ""}" style="${heatStyle(n, max)}"${n ? ` data-fe-cell="${fi}:${ri}"` : ""}
+          title="${esc(`${h.firmName(k)} · ${c}: ${n} von ${h.firmChecked.get(k)} geprüften Rechnungen`)}">${n || ""}</td>`;
+      }).join("")}</tr>`).join("");
+    const cut = h.rules.length > nR || h.firms.length > nR
+      ? `<p class="batch-note">Gezeigt: ${fmtInt(rules.length)} von ${fmtInt(h.rules.length)} Regeln und ${fmtInt(firms.length)} von ${fmtInt(h.firms.length)} Firmen.</p>` : "";
+    return controls + `<div class="tbl-wrap"><table class="fe-heat">${head}${body}</table></div>` + cut;
+  }
+
+  function showErrors() {
+    const b = state.batch;
+    state.item = null;
+    showView("errors");
+    $("#fe-dedup").checked = b.an.dedup;
+    renderErrors(b);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  // Klicks nur auf der Fehlerseite (Tabellen, Sortieren und CSV laufen über wireAnalysis)
+  function wireErrors() {
+    const body = $("#fe-body");
+    body.addEventListener("click", (e) => {
+      const b = state.batch;
+      if (!b) return;
+      const sev = e.target.closest("[data-fe-sev]");
+      if (sev) {
+        const s = b.fe.noteSev, k = sev.dataset.feSev;
+        if (s.has(k) && s.size > 1) s.delete(k); else s.add(k);
+        renderErrors(b);
+        return;
+      }
+      const rt = e.target.closest("[data-fe-rt]");
+      if (rt) {
+        b.fe.ruleTrend = b.fe.ruleTrend === rt.dataset.feRt ? null : rt.dataset.feRt;
+        b.an.limit.ruletime = AN_LIMIT;
+        renderErrors(b);
+        return;
+      }
+      const cellEl = e.target.closest("[data-fe-cell]");
+      if (cellEl && b.fe.heat) {
+        const [fi, ri] = cellEl.dataset.feCell.split(":").map(Number);
+        const { rules, firms, h } = b.fe.heat;
+        b.view.firm = { label: h.firmName(firms[fi]), nrs: h.firmNrs.get(firms[fi]) };
+        b.view.rule = rules[ri];
+        anGoList(b);
+      }
+    });
+    body.addEventListener("change", (e) => {
+      const b = state.batch;
+      if (!b) return;
+      if (e.target.id === "fe-heat-warn") { b.fe.heatWarn = e.target.checked; renderErrors(b); }
+      else if (e.target.id === "fe-heat-size") { b.fe.heatSize = Number(e.target.value); renderErrors(b); }
+    });
+    $("#fe-dedup").addEventListener("change", (e) => {
+      const b = state.batch;
+      if (!b) return;
+      b.an.dedup = e.target.checked;
+      renderErrors(b);
+    });
+    $("#fe-back").addEventListener("click", () => go("#/liste"));
+    $("#fe-analysis").addEventListener("click", () => go("#/auswertung"));
+    const open = () => { const b = state.batch; if (!b) return; if (!el.batch.hidden) b.scrollY = window.scrollY; go("#/fehler"); };
+    $("#btn-batch-errors").addEventListener("click", open);
+    $("#an-errors").addEventListener("click", open);
+  }
 
   /* ------------------ Zurückweisungsgründe bearbeiten ------------------- */
 
@@ -3221,6 +3722,7 @@
   });
 
   wireAnalysis();
+  wireErrors();
   window.addEventListener("hashchange", route);
   loadSamples();
   el.rejectCount.textContent = reject.entries.length;

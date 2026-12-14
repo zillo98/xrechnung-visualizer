@@ -17,6 +17,9 @@ ausschließlich auf den **offiziellen KoSIT-Komponenten**.
   je Firma mit Trend (verbessert, verschlechtert …), Zeitverlauf je Monat, Zurückweisungsgründe im
   Vergleich, nach Format/Profil, je Käufer, Stand der Umstellung; jede Tabelle als CSV
   (siehe [unten](#auswertung))
+- **Fehleranalyse** der Stapelprüfung: Fehler nach Regelgruppe, Warnungen und Hinweise, Regel × Firma
+  (Heatmap), Fehler, die zusammen auftreten, Verlauf je Regel, nach Prüfszenario, Fehlerstellen (XPath);
+  jede Tabelle als CSV (siehe [unten](#fehleranalyse))
 - **ZUGFeRD-/Factur-X-PDFs**: die eingebettete Rechnungs-XML wird aus dem PDF/A-3-Container
   gelesen und wie eine XML-Rechnung geprüft und dargestellt
 - **Reine PDFs** ohne eingebettete Rechnungs-XML werden angezeigt, aber deutlich als
@@ -204,6 +207,39 @@ zählen nicht mit.
   `pruefung-<Start des Laufs>-auswertung-<tabelle>.csv` (`uebersicht`, `firmen`, `monate`, `gruende`,
   `formate`, `kaeufer`, `ordner`, `formatwechsel`). Die Übersicht nennt auch, ob ein Listenfilter aktiv war,
   und die verwendete Liste der Zurückweisungsgründe.
+
+### Fehleranalyse
+
+Der Knopf **Fehleranalyse** (in der Stapelliste und auf der Auswertung) öffnet `#/fehler` mit Statistiken zu den
+Meldungen der Validatoren. Ausgewertet werden dieselben Rechnungen wie in der Auswertung (Listenfilter, Duplikate);
+Bezugsgröße sind die Rechnungen mit Regelprüfung. Regelcodes, Schweregrad und Prüfszenario hat jede Zeile; Hinweise
+und Fehlerstellen gibt es nur, wenn die Meldungen vorliegen (in diesem Browser geprüft oder `…-meldungen.json`
+importiert), sonst sagt die Seite das.
+
+- **Fehler nach Regelgruppe**: Schema (XSD, `cvc-…`), ZUGFeRD/Factur-X (FeRD, `BR-FX…`, `FX-…`), XRechnung national
+  (`BR-DE-…`), Berechnungen und Bedingungen (`BR-CO-…`), Codelisten (`BR-CL-…`), Umsatzsteuer-Kategorien (`BR-S-…`,
+  `BR-Z-…`, `BR-AE-…` …), EN-16931-Kernregeln (`BR-01` …, `BR-DEC-…`), Syntaxregeln (`CII-…`, `UBL-…`), Peppol. Je
+  Gruppe die Rechnungen mit Fehler, davon mit Zurückweisungsgrund bzw. nur toleriert, mit Warnung, Firmen.
+- **Warnungen und Hinweise**: Rangliste wie bei den Fehlern, nach Schweregrad filterbar. Klick auf eine Zeile zeigt
+  die Rechnungen in der Liste.
+- **Regel × Firma**: Heatmap der häufigsten Regeln (Spalten) und der Firmen mit den meisten betroffenen Rechnungen
+  (Zeilen), 10 bis 40 je Achse, auf Wunsch mit Warnungen. Klick auf eine Zelle zeigt genau diese Rechnungen in der
+  Liste (Filter Firma und Regel). Das CSV enthält alle Paare Firma/Regel (für Pivot-Tabellen).
+- **Fehler, die zusammen auftreten**: *Paare* von Fehlern, die in mindestens zwei Rechnungen gemeinsam vorkommen,
+  mit „B bei A“, „A bei B“ und Übereinstimmung (gemeinsam / mindestens einer der beiden). *Gruppen* verbinden Regeln,
+  deren Paare zu mindestens 80 % übereinstimmen, z. B. BR-CO-14 + BR-CO-17 + BR-S-09 bei falschem Steuerbetrag: eine
+  Ursache, mehrere Meldungen. Klick auf eine Gruppe zeigt die Rechnungen mit allen Regeln der Gruppe.
+- **Verlauf je Regel**: Rechnungen mit dem Fehler je Monat (Rechnungsdatum), dazu die **Tendenz**: Anteil der
+  Rechnungen mit dem Fehler in den letzten 3 Monaten gegen die Zeit davor. „steigend“/„fallend“ ab 5 Prozentpunkten
+  Unterschied und dem 1,5-Fachen, „neu“/„verschwunden“, wenn der Fehler nur in einem der Zeiträume vorkommt; bei
+  weniger als 4 Monaten keine Tendenz.
+- **Nach Prüfszenario**: Rechnungen, Fehlerquote, angenommen/abgelehnt, Ø Fehler und Warnungen und die häufigsten
+  Fehler je Validator-Szenario (XRechnung, EN 16931, FeRD EXTENDED/BASIC, kein Prüfszenario).
+- **Fehlerstellen**: die Elemente, an denen Fehler und Warnungen gemeldet werden, aus dem XPath des Prüfberichts ohne
+  Namensräume und Positionen (alle Rechnungspositionen fallen zusammen). Schemafehler nennen nur Zeile und Spalte.
+- **Export**: jede Tabelle als CSV, Dateinamen `pruefung-<Start des Laufs>-auswertung-<tabelle>.csv`
+  (`fehler-regelgruppen`, `warnungen-hinweise`, `regel-firma`, `fehler-gruppen`, `fehler-paare`, `fehler-verlauf`,
+  `fehler-szenarien`, `fehlerstellen`).
 
 **Demo-Daten**: `samples/demo/` enthält 100 erfundene Rechnungen von zehn Lieferanten über 2026 (XRechnung
 CII, dazu EN 16931, ZUGFeRD MINIMUM, Duplikate und reine PDFs), mit gezielt eingebauten Fehlern, sodass jeder

@@ -73,6 +73,7 @@
           </div>
         </details>
         <button id="btn-batch-analysis" class="btn small primary" title="Annahmequote, Statistik je Firma mit Trend, Zeitverlauf, Zurückweisungsgründe im Vergleich – mit CSV-Export">Auswertung</button>
+        <button id="btn-batch-errors" class="btn small" title="Statistiken zu den Meldungen der Validatoren: Regelgruppen, Warnungen und Hinweise, Regel × Firma, gemeinsame Fehler, Verlauf, Szenarien, Fehlerstellen">Fehleranalyse</button>
         <button id="btn-batch-import" class="btn small" title="Liste und/oder Meldungen aus einem früheren JSON-Export laden">Importieren…</button>
         <button id="btn-batch-attach" class="btn small" title="Ordner mit den Rechnungen wählen, damit sich die importierten Zeilen mit allen Details öffnen lassen" hidden>Dateien zuordnen…</button>
         <button id="btn-batch-new" class="btn small">Neue Prüfung</button>
@@ -162,10 +163,27 @@
       </div>
       <div class="batch-actions">
         <label class="br-opt" title="Dateien mit gleicher Rechnungsnummer vom gleichen Verkäufer und gleichem Ergebnis (z. B. ZUGFeRD-PDF und daraus gelesene XML) zählen nur einmal, mit der kleinsten Nr. Mit anderem Ergebnis (z. B. abgelehnt und berichtigt neu eingereicht) zählen beide."><input type="checkbox" id="an-dedup" checked> Doppelte nur einmal zählen</label>
+        <button id="an-errors" class="btn small">Fehleranalyse</button>
         <button id="an-back" class="btn small">← Zur Liste</button>
       </div>
     </div>
     <div id="an-body"></div>
+  </section>
+
+  <!-- Fehleranalyse der Stapelprüfung: Statistiken zu den Meldungen der Validatoren, eigene Ansicht unter #/fehler -->
+  <section id="errors-view" hidden>
+    <div class="batch-head">
+      <div>
+        <h2>Fehleranalyse</h2>
+        <div id="fe-scope" class="batch-summary"></div>
+      </div>
+      <div class="batch-actions">
+        <label class="br-opt" title="Dateien mit gleicher Rechnungsnummer vom gleichen Verkäufer und gleichem Ergebnis zählen nur einmal (wie in der Auswertung)"><input type="checkbox" id="fe-dedup" checked> Doppelte nur einmal zählen</label>
+        <button id="fe-analysis" class="btn small">Auswertung</button>
+        <button id="fe-back" class="btn small">← Zur Liste</button>
+      </div>
+    </div>
+    <div id="fe-body"></div>
   </section>
 
   <!-- Importierte Zeile ohne Datei: Eckdaten und Meldungen aus dem Import (#/liste/<Nr.>) -->
