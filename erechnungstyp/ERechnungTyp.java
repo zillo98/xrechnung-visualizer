@@ -117,12 +117,12 @@ public class ERechnungTyp {
                 case "--ohne-liste" -> list = false;
                 case "--csv" -> {
                     if (++i >= args.length) { System.err.println("--csv braucht einen Dateinamen."); System.exit(2); }
-                    csv = Paths.get(args[i]);
+                    csv = toPath(args[i]);
                 }
                 default -> {
                     if (a.startsWith("-")) { System.err.println("Unbekannte Option: " + a); usage(System.err); System.exit(2); }
                     if (dir != null) { System.err.println("Bitte nur einen Ordner angeben."); System.exit(2); }
-                    dir = Paths.get(stripQuotes(a));
+                    dir = toPath(a);
                 }
             }
         }
@@ -169,10 +169,22 @@ public class ERechnungTyp {
         }
     }
 
+    /** Pfad aus der Befehlszeile; bei unzulaessigen Zeichen eine klare Meldung statt eines Stacktrace. */
+    static Path toPath(String s) {
+        try {
+            return Paths.get(stripQuotes(s));
+        } catch (java.nio.file.InvalidPathException e) {
+            System.err.println("Ungültiger Pfad: " + s);
+            if (s.contains("\"")) System.err.println("Bitte den Pfad ohne \\ am Ende angeben, z. B. \"C:\\Rechnungen\" statt \"C:\\Rechnungen\\\".");
+            System.exit(2);
+            return null;
+        }
+    }
+
     static String stripQuotes(String s) {
         s = s.trim();
         if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) s = s.substring(1, s.length() - 1);
-        // "C:\Ordner\" aus der Eingabeaufforderung: das schliessende \" kommt als " an
+        // "C:\Ordner\" bei direktem java-Aufruf: das schliessende \" kommt als " an (erechnungstyp.bat korrigiert das schon)
         if (s.endsWith("\"")) s = s.substring(0, s.length() - 1);
         if (s.matches("[A-Za-z]:")) s += "\\"; // "C:" waere das aktuelle Verzeichnis auf C:, gemeint ist das Laufwerk
         return s;
