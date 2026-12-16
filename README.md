@@ -426,6 +426,15 @@ java -cp lib\pdfbox-app-3.0.8.jar tools\MakePlainPdf.java samples\beispiel-pdf-o
 | ![ZUGFeRD EXTENDED](docs/05-zugferd.png) ZUGFeRD EXTENDED mit FeRD-Regeln geprüft | ![PDF-Container](docs/08-pdf-container.png) PDF-Container-Prüfung (Fehlerfall ohne PDF/A) |
 | ![Anlagen](docs/06-anlagen.png) Anlagen und Zahlungsangaben | ![Unterpositionen](docs/07-subpositionen.png) Unterpositionen |
 
+## Zusatzwerkzeug: E-Rechnungstyp ermitteln
+
+Getrennt vom Viewer liegt in [`erechnungstyp/`](erechnungstyp/README.md) ein eigenes
+Kommandozeilen-Werkzeug. Es liest einen Ordner (mit Unterordnern und ZIP-Archiven) und listet je
+Datei den genauen E-Rechnungstyp mit Windows-Pfad und Dateinamen, z. B. „XRechnung 3.0 (UBL)“,
+„ZUGFeRD 2.x / Factur-X 1.0 Profil BASIC“, „ZUGFeRD 1.0 Profil COMFORT“ oder „Keine E-Rechnung: reines PDF“.
+Ausgabe in der Konsole und als CSV-Liste für Excel. Es hat eigene `build.bat`/`erechnungstyp.bat`
+und eine eigene Java-Laufzeit.
+
 ## Start
 
 **Einmalig nach dem Klonen bauen.** Das Repository enthält nur Quelltext und die
@@ -472,6 +481,7 @@ xrechnung-visualizer/
 │  │  └─ resources/facturx/   ergänzt: Factur-X 1.09.2 EXTENDED + BASIC (Schema + Schematron, FeRD)
 │  └─ visualization/          xrechnung-visualization v2026-12-03 (XSLT 2.0)
 ├─ lib/                       PDFBox 3.0.8 (PDF-Anhänge)
+├─ erechnungstyp/             eigenständiges Werkzeug: E-Rechnungstyp je Datei eines Ordners
 └─ runtime/                   schlanke Java-21-Laufzeit (von build.bat erzeugt, nicht im Repository)
 ```
 

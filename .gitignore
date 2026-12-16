@@ -18,3 +18,9 @@ vendor/*.zip
 # Lokale Einstellungen von Claude Code (gehoeren nicht ins Repo)
 .claude/
 CLAUDE.local.md
+
+# E-Rechnungstyp-Werkzeug (mit erechnungstyp\build.bat erzeugt)
+erechnungstyp/classes/
+erechnungstyp/lib/
+erechnungstyp/runtime/
+erechnungstyp/ergebnisse/
