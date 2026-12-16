@@ -18,10 +18,16 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -30,6 +36,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -37,7 +44,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -132,18 +138,29 @@ public class ERechnungTyp {
         if (!Files.exists(dir)) { System.err.println("Ordner nicht gefunden: " + dir); System.exit(1); }
 
         List<Path> files = new ArrayList<>();
+        Map<Path, IOException> blocked = new LinkedHashMap<>(); // Ordner/Dateien ohne Zugriff
         if (Files.isRegularFile(dir)) files.add(dir);
-        else try (Stream<Path> s = recursive ? Files.walk(dir) : Files.list(dir)) {
-            s.filter(Files::isRegularFile).forEach(files::add);
+        else collectFiles(dir, recursive, files, blocked);
+        if (blocked.containsKey(dir)) {
+            System.err.println("Ordner nicht lesbar: " + dir + " (" + message(blocked.get(dir)) + ")");
+            System.exit(1);
         }
         files.sort(Comparator.comparing(p -> p.toString().toLowerCase(Locale.ROOT)));
 
         System.out.println("E-Rechnungstyp ermitteln");
         System.out.println("Ordner:  " + dir + (recursive ? "  (mit Unterordnern)" : ""));
-        System.out.println("Dateien: " + files.size());
+        System.out.println("Dateien: " + files.size() + (blocked.isEmpty() ? "" : "  (ohne Zugriff übersprungen: " + blocked.size() + ")"));
         System.out.println();
 
         List<Row> rows = classifyAll(files, zips);
+        blocked.forEach((p, e) -> {
+            Row r = baseRow(p);
+            r.type = "Nicht gelesen (kein Zugriff auf Ordner oder Datei)";
+            r.einvoice = "prüfen";
+            r.note = message(e);
+            rows.add(r);
+        });
+        sortRows(rows);
 
         if (list) printTable(System.out, rows);
         printSummary(System.out, rows);
@@ -154,9 +171,8 @@ public class ERechnungTyp {
             String base = dir.getFileName() == null ? "laufwerk" : dir.getFileName().toString().replaceAll("[^\\p{L}\\p{N}._-]+", "_");
             csv = out.resolve("erechnungstyp_" + base + "_" + stamp + ".csv");
         }
-        csv = csv.toAbsolutePath().normalize();
-        if (csv.getParent() != null) Files.createDirectories(csv.getParent());
-        writeCsv(csv, rows);
+        csv = saveCsv(csv.toAbsolutePath().normalize(), rows);
+        if (csv == null) System.exit(1);
         System.out.println();
         System.out.println("CSV-Liste: " + csv);
 
@@ -258,9 +274,30 @@ public class ERechnungTyp {
         }
         pool.shutdown();
         if (progress) System.err.println();
-        // nach Ordner, dann Dateiname: Dateien eines Ordners stehen zusammen, Unterordner danach
-        rows.sort(Comparator.comparing((Row r) -> r.folder.toLowerCase(Locale.ROOT)).thenComparing(r -> r.file.toLowerCase(Locale.ROOT)));
         return rows;
+    }
+
+    /** Nach Ordner, dann Dateiname: Dateien eines Ordners stehen zusammen, Unterordner danach. */
+    static void sortRows(List<Row> rows) {
+        rows.sort(Comparator.comparing((Row r) -> r.folder.toLowerCase(Locale.ROOT)).thenComparing(r -> r.file.toLowerCase(Locale.ROOT)));
+    }
+
+    /** Dateien eines Ordners sammeln; was nicht lesbar ist, landet in blocked und bricht den Lauf nicht ab. */
+    static void collectFiles(Path dir, boolean recursive, List<Path> files, Map<Path, IOException> blocked) throws IOException {
+        Files.walkFileTree(dir, Set.of(), recursive ? Integer.MAX_VALUE : 1, new SimpleFileVisitor<>() {
+            @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) {
+                if (Files.isRegularFile(f)) files.add(f);
+                return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult visitFileFailed(Path f, IOException e) {
+                blocked.put(f, e);
+                return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult postVisitDirectory(Path d, IOException e) {
+                if (e != null) blocked.put(d, e);
+                return FileVisitResult.CONTINUE;
+            }
+        });
     }
 
     static Row baseRow(Path p) {
@@ -273,6 +310,7 @@ public class ERechnungTyp {
 
     static List<Row> classifyFile(Path p, boolean zips) {
         Row r = baseRow(p);
+        List<Row> out = new ArrayList<>(); // bei ZIP: die Eintraege; bleiben auch bei einem Fehler erhalten
         try {
             long size = Files.size(p);
             if (size == 0) {
@@ -283,15 +321,8 @@ public class ERechnungTyp {
             byte[] head = readHead(p, 4096);
             Kind kind = sniff(head, r.file);
             if (kind == Kind.ZIP && zips) {
-                List<Row> out = new ArrayList<>();
                 try (InputStream in = Files.newInputStream(p)) {
-                    scanZip(in, p.toString(), out, 1);
-                }
-                if (out.isEmpty()) {
-                    r.type = "ZIP-Archiv (leer)";
-                    r.einvoice = "nein";
-                    r.container = "ZIP";
-                    out.add(r);
+                    scanZip(in, r, out, 1);
                 }
                 return out;
             }
@@ -307,7 +338,8 @@ public class ERechnungTyp {
             r.einvoice = "prüfen";
             r.note = message(e);
         }
-        return List.of(r);
+        out.add(r);
+        return out;
     }
 
     static String message(Throwable e) {
@@ -327,7 +359,7 @@ public class ERechnungTyp {
 
     /** Dateiart am Inhalt erkennen (nicht an der Endung). */
     static Kind sniff(byte[] b, String name) {
-        if (b.length >= 4 && b[0] == 'P' && b[1] == 'K' && b[2] == 3 && b[3] == 4) return Kind.ZIP;
+        if (b.length >= 4 && b[0] == 'P' && b[1] == 'K' && (b[2] == 3 && b[3] == 4 || b[2] == 5 && b[3] == 6)) return Kind.ZIP; // PK56: leeres Archiv
         String s = new String(b, 0, Math.min(b.length, 1024), StandardCharsets.ISO_8859_1);
         if (s.contains("%PDF-")) return Kind.PDF;
         String t = s;
@@ -376,15 +408,18 @@ public class ERechnungTyp {
     static void classifyOther(Row r, Kind kind) {
         String ext = ext(r.file);
         r.einvoice = "nein";
-        r.type = switch (ext) {
-            case "" -> "Keine E-Rechnung (Datei ohne Endung)";
-            case "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic" -> "Keine E-Rechnung (Bild ." + ext + ")";
-            case "doc", "docx", "odt", "rtf", "txt" -> "Keine E-Rechnung (Textdokument ." + ext + ")";
-            case "xls", "xlsx", "ods", "csv" -> "Keine E-Rechnung (Tabelle ." + ext + ")";
-            case "msg", "eml" -> "Keine E-Rechnung (E-Mail ." + ext + ", Anhänge werden nicht gelesen)";
-            case "zip" -> "ZIP-Archiv (nicht durchsucht)";
-            default -> "Keine E-Rechnung (Dateityp ." + ext + ")";
-        };
+        switch (ext) {
+            case "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic" -> r.type = "Keine E-Rechnung (Bild ." + ext + ")";
+            case "doc", "docx", "docm", "odt", "rtf", "txt" -> r.type = "Keine E-Rechnung (Textdokument ." + ext + ")";
+            case "xls", "xlsx", "xlsm", "ods", "csv" -> r.type = "Keine E-Rechnung (Tabelle ." + ext + ")";
+            // Nicht gelesene Behaelter koennen E-Rechnungen enthalten: pruefen statt nein
+            case "msg", "eml" -> { r.type = "E-Mail ." + ext + " (Anhänge werden nicht gelesen)"; r.einvoice = "prüfen"; }
+            case "7z", "rar", "gz", "tgz", "tar", "bz2", "xz" -> { r.type = "Archiv ." + ext + " (nicht durchsucht)"; r.einvoice = "prüfen"; }
+            default -> {
+                if (kind == Kind.ZIP || ext.equals("zip")) { r.type = "ZIP-Archiv (nicht durchsucht)"; r.einvoice = "prüfen"; }
+                else r.type = ext.isEmpty() ? "Keine E-Rechnung (Datei ohne Endung)" : "Keine E-Rechnung (Dateityp ." + ext + ")";
+            }
+        }
     }
 
     static String ext(String name) {
@@ -394,44 +429,49 @@ public class ERechnungTyp {
 
     /* ------------------------------- ZIP --------------------------------- */
 
-    static void scanZip(InputStream raw, String archivePath, List<Row> out, int depth) throws IOException {
-        try (ZipInputStream zin = new ZipInputStream(raw, StandardCharsets.UTF_8)) {
+    /** DOS-Codepage, in der Windows-Packer Dateinamen ohne UTF-8-Kennzeichen ablegen. */
+    static final Charset DOS = Charset.forName("IBM850");
+
+    /**
+     * Liest ein ZIP-Archiv und haengt je Eintrag eine Zeile an out an. Das Archiv selbst (archive)
+     * kommt nur dann als Zeile dazu, wenn es leer, ein Office-Dokument oder nicht vollstaendig
+     * lesbar ist; bereits erkannte Eintraege bleiben dabei erhalten.
+     */
+    static void scanZip(InputStream raw, Row archive, List<Row> out, int depth) {
+        String archivePath = archive.fullPath();
+        List<Row> found = new ArrayList<>();
+        archive.container = "ZIP";
+        if (depth > 1) addNote(archive, "im ZIP-Archiv");
+        // Namen mit UTF-8-Kennzeichen liest Java immer als UTF-8, die uebrigen hier als DOS-Codepage
+        try (ZipInputStream zin = new ZipInputStream(raw, DOS)) {
             ZipEntry e;
-            while (true) {
-                try {
-                    e = zin.getNextEntry();
-                } catch (IllegalArgumentException bad) {
-                    // Dateinamen in alter DOS-Codepage statt UTF-8: Rest des Archivs ueberspringen
-                    Row r = new Row();
-                    r.folder = archivePath;
-                    r.file = "(weitere Einträge)";
-                    r.type = "Fehler beim Lesen";
-                    r.einvoice = "prüfen";
-                    r.note = "Dateinamen im ZIP nicht lesbar (" + message(bad) + ")";
-                    out.add(r);
-                    return;
-                }
-                if (e == null) break;
+            while ((e = zin.getNextEntry()) != null) {
                 if (e.isDirectory()) continue;
-                String name = e.getName().replace('/', '\\');
+                String name = entryName(e.getName()).replace('/', '\\');
                 int slash = name.lastIndexOf('\\');
                 Row r = new Row();
                 r.folder = archivePath + (slash < 0 ? "" : "\\" + name.substring(0, slash));
                 r.file = slash < 0 ? name : name.substring(slash + 1);
                 try {
                     byte[] data = readLimited(zin, MAX_ZIP_ENTRY);
+                    if (isOfficeMarker(name, data)) { // docx, xlsx, odt ... : ein Dokument, kein Archiv
+                        classifyOther(archive, Kind.OTHER);
+                        if (ext(archive.file).equals("zip")) archive.type = "Keine E-Rechnung (Office-Dokument im ZIP-Format)";
+                        archive.einvoice = "nein";
+                        archive.container = "";
+                        out.add(archive);
+                        return;
+                    }
                     if (data == null) {
                         r.type = "Nicht gelesen (Eintrag größer als 200 MB)";
                         r.einvoice = "prüfen";
-                        out.add(r);
+                        found.add(r);
                         continue;
                     }
-                    if (data.length == 0) { r.type = "Leere Datei"; r.einvoice = "nein"; out.add(r); continue; }
+                    if (data.length == 0) { r.type = "Leere Datei"; r.einvoice = "nein"; found.add(r); continue; }
                     Kind kind = sniff(data, r.file);
                     if (kind == Kind.ZIP && depth < MAX_ZIP_DEPTH) {
-                        int before = out.size();
-                        scanZip(new ByteArrayInputStream(data), r.fullPath(), out, depth + 1);
-                        if (out.size() == before) { r.type = "ZIP-Archiv (leer)"; r.einvoice = "nein"; r.container = "ZIP"; out.add(r); }
+                        scanZip(new ByteArrayInputStream(data), r, found, depth + 1);
                         continue;
                     }
                     if (kind == Kind.PDF) classifyPdf(r, Loader.loadPDF(new RandomAccessReadBuffer(data)));
@@ -443,9 +483,38 @@ public class ERechnungTyp {
                     r.note = message(t);
                 }
                 addNote(r, "im ZIP-Archiv");
-                out.add(r);
+                found.add(r);
             }
+            if (found.isEmpty()) {
+                archive.type = "ZIP-Archiv (leer)";
+                archive.einvoice = "nein";
+                found.add(archive);
+            }
+        } catch (IOException | IllegalArgumentException ex) {
+            // beschaedigtes oder verschluesseltes Archiv: das bisher Gelesene behalten, den Rest melden
+            archive.type = "Fehler beim Lesen";
+            archive.einvoice = "prüfen";
+            addNote(archive, "Archiv nicht vollständig gelesen, weitere Einträge können fehlen (" + message(ex) + ")");
+            found.add(archive);
         }
+        out.addAll(found);
+    }
+
+    /** Als DOS-Codepage gelesener Name; ist er eigentlich UTF-8 ohne Kennzeichen (macOS, Linux), dann als UTF-8. */
+    static String entryName(String name) {
+        try {
+            ByteBuffer bytes = DOS.newEncoder().encode(java.nio.CharBuffer.wrap(name));
+            return StandardCharsets.UTF_8.newDecoder().decode(bytes).toString();
+        } catch (CharacterCodingException e) {
+            return name;
+        }
+    }
+
+    /** Eintrag, an dem ein ZIP als Office-Dokument zu erkennen ist (OOXML bzw. OpenDocument/EPUB). */
+    static boolean isOfficeMarker(String name, byte[] data) {
+        if (name.equals("[Content_Types].xml")) return true;
+        return name.equals("mimetype") && data != null
+                && new String(data, 0, Math.min(data.length, 100), StandardCharsets.ISO_8859_1).matches("(?s)application/(vnd\\.|epub).*");
     }
 
     static byte[] readLimited(InputStream in, long max) throws IOException {
@@ -715,21 +784,31 @@ public class ERechnungTyp {
             Map<String, PDComplexFileSpecification> files = embeddedFiles(doc);
             String invName = null;
             XmlInfo inv = null;
-            List<String> xmlNames = new ArrayList<>();
+            List<String> xmlNames = new ArrayList<>(), broken = new ArrayList<>();
             List<Map.Entry<String, PDComplexFileSpecification>> ordered = new ArrayList<>(files.entrySet());
             ordered.sort(Comparator.comparingInt(e -> attachmentRank(e.getKey())));
             for (var e : ordered) {
-                PDEmbeddedFile ef = embeddedFile(e.getValue());
-                if (ef == null) continue;
+                String n = e.getKey(), ext = ext(n);
                 byte[] data;
-                try { data = ef.toByteArray(); } catch (Exception ex) { continue; }
-                if (sniff(data, e.getKey()) != Kind.XML) continue;
-                xmlNames.add(e.getKey());
+                try {
+                    PDEmbeddedFile ef = embeddedFile(e.getValue());
+                    data = ef == null ? new byte[0] : ef.toByteArray();
+                } catch (Exception ex) {
+                    if (ext.equals("xml")) broken.add(n + " (" + message(ex) + ")");
+                    continue;
+                }
+                if (sniff(data, n) != Kind.XML) {
+                    if (ext.equals("xml")) broken.add(n + (data.length == 0 ? " (leer)" : " (kein XML-Inhalt)"));
+                    continue;
+                }
+                xmlNames.add(n);
                 if (inv != null) continue;
                 try {
                     XmlInfo x = readXml(data);
-                    if (x.syntax != null) { inv = x; invName = e.getKey(); }
-                } catch (Exception ignored) {}
+                    if (x.syntax != null) { inv = x; invName = n; }
+                } catch (Exception ex) {
+                    if (!ext.equals("html") && !ext.equals("htm")) broken.add(n + " (" + message(ex) + ")");
+                }
             }
 
             String level = fx.get("ConformanceLevel");
@@ -738,10 +817,15 @@ public class ERechnungTyp {
 
             if (inv == null) {
                 r.einvoice = "nein";
-                if (fxNs != null) {
+                if (!broken.isEmpty()) {
+                    r.type = "PDF mit eingebetteter XML, die nicht lesbar ist";
+                    r.einvoice = "prüfen";
+                    r.note = "nicht lesbar: " + String.join(", ", broken);
+                    if (fxNs != null) addNote(r, "XMP nennt " + fxGeneration(xmpFamily(fxNs), fxVersion) + (level == null ? "" : " Profil " + level));
+                } else if (fxNs != null) {
                     r.type = "PDF mit ZUGFeRD-/Factur-X-Metadaten, aber ohne Rechnungs-XML";
                     r.einvoice = "prüfen";
-                    r.note = "XMP nennt " + fxGeneration(fxNs, fxVersion, null) + (level == null ? "" : " Profil " + level)
+                    r.note = "XMP nennt " + fxGeneration(xmpFamily(fxNs), fxVersion) + (level == null ? "" : " Profil " + level)
                             + ", eingebettet ist aber keine Rechnungs-XML";
                 } else if (!xmlNames.isEmpty()) {
                     r.type = "Keine E-Rechnung: PDF mit eingebetteter XML, die keine Rechnung ist";
@@ -757,6 +841,7 @@ public class ERechnungTyp {
             }
 
             fillFromXml(r, inv);
+            if (!broken.isEmpty()) addNote(r, "weitere XML nicht lesbar: " + String.join(", ", broken));
             XmlType t = xmlType(inv);
             String lname = invName.toLowerCase(Locale.ROOT);
             r.container = "PDF mit eingebetteter XML '" + invName + "' (" + pdfaNote + ")";
@@ -772,23 +857,28 @@ public class ERechnungTyp {
                 return;
             }
 
+            // Generation nach der XML; nennen die XMP-Metadaten eine andere, ist das ein Widerspruch
+            String xmpFam = xmpFamily(fxNs), fam = xmlFamily(t, inv, xmpFam);
+            if (xmpFam != null && !xmpFam.equals(fam))
+                addNote(r, "Widerspruch: XMP nennt " + fxGeneration(xmpFam, fxVersion) + ", die XML ist " + fxGeneration(fam, null));
+
             if ("XR".equals(t.family())) {
                 // ZUGFeRD-Profil XRECHNUNG (xrechnung.xml) oder XRechnung-CII in einem PDF
-                String gen = fxNs != null ? fxGeneration(fxNs, fxVersion, null) : "ZUGFeRD 2.x / Factur-X 1.0";
+                String gen = fxGeneration(fam, null); // die XMP-Version kann hier die der XRechnung sein
                 r.type = gen + " Profil XRECHNUNG (" + t.type().replace(" (CII)", "") + ")";
                 if (fxNs == null) addNote(r, "XMP ohne ZUGFeRD-/Factur-X-Angaben");
                 else if (level != null && !norm(level).equals("XRECHNUNG"))
                     addNote(r, "XMP-Profil '" + level + "' passt nicht zur XML (XRECHNUNG)");
                 addNote(r, t.note());
             } else {
-                String gen = fxGeneration(fxNs, fxVersion, t.family());
+                String gen = fxGeneration(fam, fam.equals(xmpFam) ? fxVersion : null);
                 String prof = t.profile() != null ? profileName(t.profile()) : null;
                 r.type = gen + (prof == null ? "" : " Profil " + prof);
                 if (t.profile() == null) r.type = gen + ": " + t.type();
                 if (fxNs == null) addNote(r, "XMP ohne ZUGFeRD-/Factur-X-Angaben (Profil nur aus der XML)");
                 else if (level != null && t.profile() != null && !norm(level).equals(norm(t.profile())))
                     addNote(r, "Widerspruch: XMP nennt Profil '" + level + "', die XML " + prof);
-                String expect = "ZF1".equals(t.family()) ? "ZUGFeRD-invoice.xml" : "ZF20".equals(t.family()) ? "zugferd-invoice.xml" : "factur-x.xml";
+                String expect = fam.equals("ZF1") ? "ZUGFeRD-invoice.xml" : fam.equals("ZF20") ? "zugferd-invoice.xml" : "factur-x.xml";
                 if (!lname.equals(expect.toLowerCase(Locale.ROOT))) addNote(r, "Anhang heißt '" + invName + "', erwartet " + expect);
                 addNote(r, t.note());
             }
@@ -801,16 +891,27 @@ public class ERechnungTyp {
 
     static String norm(String s) { return s.replaceAll("[^A-Za-z0-9]", "").toUpperCase(Locale.ROOT).replace("COMFORT", "EN16931"); }
 
-    /** Generation aus dem XMP-Namensraum, sonst aus der XML. */
-    static String fxGeneration(String fxNs, String version, String family) {
-        if (fxNs != null) {
-            if (fxNs.startsWith("urn:ferd:")) return "ZUGFeRD 1.0";
-            if (fxNs.startsWith("urn:zugferd:")) return "ZUGFeRD 2.0";
-            return "ZUGFeRD 2.x / Factur-X " + (version == null ? "1.0" : version);
-        }
-        if ("ZF1".equals(family)) return "ZUGFeRD 1.0";
-        if ("ZF20".equals(family)) return "ZUGFeRD 2.0";
-        return "ZUGFeRD 2.x / Factur-X 1.0";
+    /** Generation laut XMP-Namensraum: ZF1, ZF20, FX oder null ohne XMP-Angaben. */
+    static String xmpFamily(String fxNs) {
+        return fxNs == null ? null : fxNs.startsWith("urn:ferd:") ? "ZF1" : fxNs.startsWith("urn:zugferd:") ? "ZF20" : "FX";
+    }
+
+    /**
+     * Generation laut XML. Kennungen ohne eigenen Generationsteil (z. B. urn:cen.eu:en16931:2017) gibt
+     * es in ZUGFeRD 2.0 und 2.1+ gleichermassen, dort entscheiden die XMP-Metadaten.
+     */
+    static String xmlFamily(XmlType t, XmlInfo x, String xmpFam) {
+        if ("ZF1".equals(t.family()) || "ZF20".equals(t.family())) return t.family();
+        boolean fixed = "XR".equals(t.family()) || nz(x.specId).toLowerCase(Locale.ROOT).contains("factur-x");
+        return !fixed && "ZF20".equals(xmpFam) ? "ZF20" : "FX";
+    }
+
+    static String fxGeneration(String family, String version) {
+        return switch (family) {
+            case "ZF1" -> "ZUGFeRD 1.0";
+            case "ZF20" -> "ZUGFeRD 2.0";
+            default -> "ZUGFeRD 2.x / Factur-X " + (version == null ? "1.0" : version);
+        };
     }
 
     /** Bekannte Namen der Rechnungs-XML zuerst pruefen. */
@@ -937,6 +1038,27 @@ public class ERechnungTyp {
                 .forEach(e -> o.printf("  %6d  %s%n", e.getValue(), e.getKey()));
     }
 
+    /**
+     * CSV schreiben. Geht das nicht (Datei noch in Excel offen, kein Schreibrecht), wird auf einen
+     * Namen mit Zeitstempel und danach auf den Temp-Ordner ausgewichen. Ergebnis: geschriebene Datei
+     * oder null.
+     */
+    static Path saveCsv(Path csv, List<Row> rows) {
+        String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
+        String name = csv.getFileName() == null ? "erechnungstyp" : csv.getFileName().toString().replaceFirst("(?i)\\.csv$", "");
+        String alt = name + "_" + stamp + ".csv";
+        for (Path target : List.of(csv, csv.resolveSibling(alt), Paths.get(System.getProperty("java.io.tmpdir")).toAbsolutePath().resolve(alt))) {
+            try {
+                if (target.getParent() != null) Files.createDirectories(target.getParent());
+                writeCsv(target, rows);
+                return target;
+            } catch (IOException e) {
+                System.err.println("CSV-Liste nicht geschrieben: " + target + " (noch in Excel geöffnet oder kein Schreibrecht? " + message(e) + ")");
+            }
+        }
+        return null;
+    }
+
     static void writeCsv(Path csv, List<Row> rows) throws IOException {
         StringBuilder sb = new StringBuilder("\uFEFF"); // BOM, damit Excel UTF-8 erkennt
         sb.append(String.join(";", "Windows-Pfad", "Dateiname", "E-Rechnungstyp", "E-Rechnung nach EN 16931",
@@ -944,10 +1066,23 @@ public class ERechnungTyp {
                 "Hinweis", "Vollständiger Pfad")).append("\r\n");
         for (Row r : rows) {
             sb.append(String.join(";", csvCell(r.folder), csvCell(r.file), csvCell(r.type), csvCell(r.einvoice),
-                    csvCell(r.docType), csvCell(r.number), csvCell(r.syntax), csvCell(r.container), csvCell(r.specId),
+                    csvCell(r.docType), csvNumber(r.number), csvCell(r.syntax), csvCell(r.container), csvCell(r.specId),
                     csvCell(r.note), csvCell(r.fullPath()))).append("\r\n");
         }
-        Files.writeString(csv, sb, StandardCharsets.UTF_8);
+        Files.write(csv, sb.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Was Excel beim Oeffnen einer CSV als Zahl, Datum oder Wahrheitswert deuten kann. */
+    static final Pattern EXCEL_CONVERTS = Pattern.compile(
+            "[\\d.,+-].*|(?:jan|feb|m[aä]r|apr|ma[iy]|jun|jul|aug|sep|o[kc]t|nov|de[zc])\\p{L}*[\\s./-]*\\d.*|wahr|falsch|true|false",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.DOTALL);
+
+    /** Rechnungsnummer: als ="..." schreiben, wenn Excel sie sonst umwandelt (2026-01 -> Jan 26, 00123 -> 123). */
+    static String csvNumber(String v) {
+        // Textkonstanten in Excel-Formeln duerfen hoechstens 255 Zeichen haben
+        if (v == null || v.length() > 255 || !EXCEL_CONVERTS.matcher(v).matches()) return csvCell(v);
+        String formula = "=\"" + v.replaceAll("\\s+", " ").replace("\"", "\"\"") + "\"";
+        return "\"" + formula.replace("\"", "\"\"") + "\"";
     }
 
     static String csvCell(String v) {

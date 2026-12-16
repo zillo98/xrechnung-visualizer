@@ -37,10 +37,14 @@ woandershin kopiert werden. Die Java-Quelldatei und `build.bat` werden zum Ausf�
 | `--ohne-liste` | keine Tabelle in der Konsole, nur Zusammenfassung und CSV |
 | `--csv <Datei>` | CSV-Liste an diese Stelle schreiben |
 
+Enthält ein Pfad ein `&`, gehört er in Anführungszeichen. PowerShell entfernt sie bei Pfaden ohne
+Leerzeichen; zusammen mit Optionen dort deshalb `'"C:\Müller&Sohn"'` schreiben.
+
 In der Konsole erscheinen alle Dateien nach Ordnern gruppiert, darunter eine Zusammenfassung je
 Typ. Zusätzlich entsteht eine **CSV-Liste** (Semikolon, UTF-8, öffnet direkt in Excel) unter
 `erechnungstyp\ergebnisse\erechnungstyp_<Ordner>_<Datum>.csv`. `erechnungstyp.bat` öffnet sie am Ende
-automatisch.
+automatisch. Ist die Zieldatei noch in Excel geöffnet oder der Ordner schreibgeschützt, wird die Liste
+unter einem Namen mit Zeitstempel daneben oder im Temp-Ordner abgelegt; die Konsole nennt den Pfad.
 
 ### Spalten der CSV-Liste
 
@@ -51,7 +55,7 @@ automatisch.
 | E-Rechnungstyp | genauer Typ, z. B. `XRechnung 3.0 (UBL)`, `ZUGFeRD 2.x / Factur-X 1.0 Profil EN 16931 (COMFORT)` |
 | E-Rechnung nach EN 16931 | `ja`, `nein` oder `prüfen` (nur nach Format, siehe unten) |
 | Dokumentart (BT-3) | z. B. `380 Rechnung`, `381 Gutschrift`, `384 Rechnungskorrektur`, `875 Abschlagsrechnung (Bau)` |
-| Rechnungsnummer (BT-1) | aus der XML |
+| Rechnungsnummer (BT-1) | aus der XML; Nummern, die Excel in Zahl oder Datum umwandeln würde (`00123`, `2026-01`), stehen als `="2026-01"` in der Datei |
 | Syntax | `UBL Invoice`, `UBL CreditNote`, `UN/CEFACT CII`, `ZUGFeRD 1.0 (CII D13B)`, `UN/EDIFACT` |
 | Container | `XML`, `PDF mit eingebetteter XML 'factur-x.xml' (PDF/A-3b)`, `PDF (kein PDF/A)` … |
 | Spezifikationskennung (BT-24) | Kennung im Original |
@@ -75,7 +79,9 @@ Die Erkennung beruht auf dem **Inhalt**, nicht auf der Dateiendung.
 | PDF mit eingebetteter UBL- oder Peppol-Rechnung (kein ZUGFeRD) | Anhang | je nach XML |
 | PDF mit ZUGFeRD-Metadaten, aber ohne Rechnungs-XML | XMP | prüfen |
 | EDIFACT INVOIC (Version, z. B. D96A EANCOM) | UNH-Segment | prüfen (EDI nach Absprache) |
+| PDF mit eingebetteter XML, die nicht lesbar ist | Anhang | prüfen |
 | reines PDF, Bild, Office-Datei, andere XML, leere Datei | Inhalt | nein |
+| nicht gelesene Behälter: E-Mail (`.msg`, `.eml`), `.7z`, `.rar`, nicht durchsuchtes ZIP | Dateiendung bzw. Inhalt | prüfen |
 
 Die Spalte **E-Rechnung nach EN 16931** bewertet nur das Format. Ob der Inhalt fehlerfrei
 ist, zeigt erst die Validierung im XRechnung Viewer.
@@ -90,3 +96,6 @@ einzelne XML sind sie deshalb nicht zu unterscheiden, im PDF schon.
 - Passwortgeschützte PDFs können nicht gelesen werden (Typ „Fehler beim Lesen“).
 - Anhänge in E-Mails (`.msg`, `.eml`) werden nicht ausgepackt.
 - ZIP-Archive werden bis zu drei Ebenen tief durchsucht, Einträge über 200 MB übersprungen.
+- Bei beschädigten oder verschlüsselten ZIP-Archiven bleiben die bis dahin gelesenen Einträge in der
+  Liste; eine Zeile für das Archiv („Fehler beim Lesen“) weist auf möglicherweise fehlende hin.
+- Ordner ohne Leserecht werden übersprungen und als eigene Zeile aufgeführt.
