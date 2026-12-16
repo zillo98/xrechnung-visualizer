@@ -80,6 +80,7 @@ Die Erkennung beruht auf dem **Inhalt**, nicht auf der Dateiendung.
 | PDF mit ZUGFeRD-Metadaten, aber ohne Rechnungs-XML | XMP | prüfen |
 | EDIFACT INVOIC (Version, z. B. D96A EANCOM) | UNH-Segment | prüfen (EDI nach Absprache) |
 | PDF mit eingebetteter XML, die nicht lesbar ist | Anhang | prüfen |
+| defekte Datei: XML nicht wohlgeformt, `.pdf`/`.xml` ohne passenden Inhalt, PDF mit teilweise defektem Anhangsverzeichnis | Inhalt bzw. Dateiendung | prüfen |
 | reines PDF, Bild, Office-Datei, andere XML, leere Datei | Inhalt | nein |
 | nicht gelesene Behälter: E-Mail (`.msg`, `.eml`), `.7z`, `.rar`, nicht durchsuchtes ZIP | Dateiendung bzw. Inhalt | prüfen |
 
@@ -98,4 +99,7 @@ einzelne XML sind sie deshalb nicht zu unterscheiden, im PDF schon.
 - ZIP-Archive werden bis zu drei Ebenen tief durchsucht, Einträge über 200 MB übersprungen.
 - Bei beschädigten oder verschlüsselten ZIP-Archiven bleiben die bis dahin gelesenen Einträge in der
   Liste; eine Zeile für das Archiv („Fehler beim Lesen“) weist auf möglicherweise fehlende hin.
-- Ordner ohne Leserecht werden übersprungen und als eigene Zeile aufgeführt.
+- Ordner ohne Leserecht und Verknüpfungen ohne Ziel werden übersprungen und als eigene Zeile aufgeführt.
+- Verknüpfte Ordner (symbolische Links, Junctions) werden mitgelesen. Liegt das Ziel ebenfalls im
+  geprüften Ordner, erscheinen die Dateien unter beiden Pfaden.
+- Office-Dokumente stehen als eine Zeile in der Liste; darin eingebettete E-Rechnungen werden zusätzlich aufgeführt.

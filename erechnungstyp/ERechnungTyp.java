@@ -1,13 +1,13 @@
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSBase;
+import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSString;
 import org.apache.pdfbox.io.RandomAccessReadBuffer;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentCatalog;
-import org.apache.pdfbox.pdmodel.PDDocumentNameDictionary;
-import org.apache.pdfbox.pdmodel.PDEmbeddedFilesNameTreeNode;
 import org.apache.pdfbox.pdmodel.common.PDMetadata;
-import org.apache.pdfbox.pdmodel.common.PDNameTreeNode;
 import org.apache.pdfbox.pdmodel.common.filespecification.PDComplexFileSpecification;
 import org.apache.pdfbox.pdmodel.common.filespecification.PDEmbeddedFile;
 
@@ -22,8 +22,11 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemLoopException;
+import java.nio.file.FileVisitOption;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
@@ -31,7 +34,9 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -111,6 +116,8 @@ public class ERechnungTyp {
 
     public static void main(String[] args) throws Exception {
         PDFBOX_LOG.setLevel(java.util.logging.Level.OFF);
+        String line = System.getenv("ERT_ARGS");
+        if (args.length == 0 && line != null) args = splitArgs(line);
         Path dir = null, csv = null;
         boolean recursive = true, zips = true, open = false, list = true;
         for (int i = 0; i < args.length; i++) {
@@ -185,6 +192,30 @@ public class ERechnungTyp {
         }
     }
 
+    /**
+     * Zerlegt die Befehlszeile, die erechnungstyp.bat in der Umgebungsvariablen ERT_ARGS uebergibt.
+     * Als normale Argumente wuerde java.exe sie in die ANSI-Codepage umwandeln; Ordner mit anderen
+     * Zeichen (z. B. polnische Namen, vom Mac kopierte Umlaute) waeren dann nicht auffindbar.
+     * Anfuehrungszeichen fassen zusammen, ein Backslash ist immer ein normales Zeichen.
+     */
+    static String[] splitArgs(String line) {
+        List<String> out = new ArrayList<>();
+        StringBuilder cur = null;
+        boolean quoted = false;
+        for (char c : line.toCharArray()) {
+            if (!quoted && (c == ' ' || c == '\t')) {
+                if (cur != null) out.add(cur.toString());
+                cur = null;
+                continue;
+            }
+            if (cur == null) cur = new StringBuilder();
+            if (c == '"') quoted = !quoted;
+            else cur.append(c);
+        }
+        if (cur != null) out.add(cur.toString());
+        return out.toArray(new String[0]);
+    }
+
     /** Pfad aus der Befehlszeile; bei unzulaessigen Zeichen eine klare Meldung statt eines Stacktrace. */
     static Path toPath(String s) {
         try {
@@ -200,7 +231,7 @@ public class ERechnungTyp {
     static String stripQuotes(String s) {
         s = s.trim();
         if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) s = s.substring(1, s.length() - 1);
-        // "C:\Ordner\" bei direktem java-Aufruf: das schliessende \" kommt als " an (erechnungstyp.bat korrigiert das schon)
+        // "C:\Ordner\" bei direktem java-Aufruf: das schliessende \" kommt als " an
         if (s.endsWith("\"")) s = s.substring(0, s.length() - 1);
         if (s.matches("[A-Za-z]:")) s += "\\"; // "C:" waere das aktuelle Verzeichnis auf C:, gemeint ist das Laufwerk
         return s;
@@ -282,15 +313,20 @@ public class ERechnungTyp {
         rows.sort(Comparator.comparing((Row r) -> r.folder.toLowerCase(Locale.ROOT)).thenComparing(r -> r.file.toLowerCase(Locale.ROOT)));
     }
 
-    /** Dateien eines Ordners sammeln; was nicht lesbar ist, landet in blocked und bricht den Lauf nicht ab. */
+    /**
+     * Dateien eines Ordners sammeln; was nicht lesbar ist, landet in blocked und bricht den Lauf nicht ab.
+     * Verknuepfte Ordner (Symlink, Junction) werden mitgelesen.
+     */
     static void collectFiles(Path dir, boolean recursive, List<Path> files, Map<Path, IOException> blocked) throws IOException {
-        Files.walkFileTree(dir, Set.of(), recursive ? Integer.MAX_VALUE : 1, new SimpleFileVisitor<>() {
+        Files.walkFileTree(dir, Set.of(FileVisitOption.FOLLOW_LINKS), recursive ? Integer.MAX_VALUE : 1, new SimpleFileVisitor<>() {
             @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) {
                 if (Files.isRegularFile(f)) files.add(f);
+                else if (a.isSymbolicLink()) blocked.put(f, new NoSuchFileException(f.toString(), null, "Ziel der Verknüpfung nicht gefunden"));
                 return FileVisitResult.CONTINUE;
             }
             @Override public FileVisitResult visitFileFailed(Path f, IOException e) {
-                blocked.put(f, e);
+                // Verknuepfung auf einen uebergeordneten Ordner: dessen Dateien stehen schon in der Liste
+                if (!(e instanceof FileSystemLoopException)) blocked.put(f, e);
                 return FileVisitResult.CONTINUE;
             }
             @Override public FileVisitResult postVisitDirectory(Path d, IOException e) {
@@ -381,7 +417,7 @@ public class ERechnungTyp {
             x = readXml(data);
         } catch (Exception e) {
             r.type = "XML nicht lesbar (kein wohlgeformtes XML)";
-            r.einvoice = "nein";
+            r.einvoice = looksLikeXml(r.file, data) ? "prüfen" : "nein"; // HTML, UTF-16-Text u. Ae.: nein
             r.note = message(e);
             return;
         }
@@ -398,6 +434,13 @@ public class ERechnungTyp {
         if (x.sbdh) addNote(r, "in einem Peppol-Umschlag (StandardBusinessDocument)");
     }
 
+    /** Koennte die nicht lesbare Datei eine defekte Rechnung sein (Endung .xml oder Kennung einer Rechnungssyntax)? */
+    static boolean looksLikeXml(String name, byte[] data) {
+        if (ext(name).equals("xml")) return true;
+        String s = new String(data, 0, Math.min(data.length, 4096), StandardCharsets.ISO_8859_1).replace("\0", "");
+        return s.contains("CrossIndustry") || s.contains("urn:oasis:names:specification:ubl:");
+    }
+
     static void fillFromXml(Row r, XmlInfo x) {
         r.syntax = x.syntax == null ? "" : x.syntax;
         r.specId = nz(x.specId);
@@ -408,7 +451,11 @@ public class ERechnungTyp {
     static void classifyOther(Row r, Kind kind) {
         String ext = ext(r.file);
         r.einvoice = "nein";
+        if (r.file.startsWith("._")) { r.type = "Keine E-Rechnung (macOS-Begleitdatei)"; return; }
         switch (ext) {
+            // Die Endung verspricht eine Rechnungsdatei, der Inhalt ist aber defekt: pruefen statt nein
+            case "pdf" -> { r.type = "PDF nicht lesbar (kein PDF-Inhalt)"; r.einvoice = "prüfen"; }
+            case "xml" -> { r.type = "XML nicht lesbar (kein XML-Inhalt)"; r.einvoice = "prüfen"; }
             case "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic" -> r.type = "Keine E-Rechnung (Bild ." + ext + ")";
             case "doc", "docx", "docm", "odt", "rtf", "txt" -> r.type = "Keine E-Rechnung (Textdokument ." + ext + ")";
             case "xls", "xlsx", "xlsm", "ods", "csv" -> r.type = "Keine E-Rechnung (Tabelle ." + ext + ")";
@@ -435,11 +482,13 @@ public class ERechnungTyp {
     /**
      * Liest ein ZIP-Archiv und haengt je Eintrag eine Zeile an out an. Das Archiv selbst (archive)
      * kommt nur dann als Zeile dazu, wenn es leer, ein Office-Dokument oder nicht vollstaendig
-     * lesbar ist; bereits erkannte Eintraege bleiben dabei erhalten.
+     * lesbar ist; bereits erkannte Eintraege bleiben dabei erhalten. Von einem Office-Dokument werden
+     * nur Eintraege aufgefuehrt, die selbst Rechnungen sind.
      */
     static void scanZip(InputStream raw, Row archive, List<Row> out, int depth) {
         String archivePath = archive.fullPath();
         List<Row> found = new ArrayList<>();
+        boolean contentTypes = false, officePart = false, openDocument = false;
         archive.container = "ZIP";
         if (depth > 1) addNote(archive, "im ZIP-Archiv");
         // Namen mit UTF-8-Kennzeichen liest Java immer als UTF-8, die uebrigen hier als DOS-Codepage
@@ -454,14 +503,9 @@ public class ERechnungTyp {
                 r.file = slash < 0 ? name : name.substring(slash + 1);
                 try {
                     byte[] data = readLimited(zin, MAX_ZIP_ENTRY);
-                    if (isOfficeMarker(name, data)) { // docx, xlsx, odt ... : ein Dokument, kein Archiv
-                        classifyOther(archive, Kind.OTHER);
-                        if (ext(archive.file).equals("zip")) archive.type = "Keine E-Rechnung (Office-Dokument im ZIP-Format)";
-                        archive.einvoice = "nein";
-                        archive.container = "";
-                        out.add(archive);
-                        return;
-                    }
+                    if (name.equals("[Content_Types].xml")) contentTypes = true;
+                    else if (OFFICE_PART.matcher(name).lookingAt()) officePart = true;
+                    else if (name.equals("mimetype") && isOpenDocument(data)) openDocument = true;
                     if (data == null) {
                         r.type = "Nicht gelesen (Eintrag größer als 200 MB)";
                         r.einvoice = "prüfen";
@@ -497,6 +541,16 @@ public class ERechnungTyp {
             addNote(archive, "Archiv nicht vollständig gelesen, weitere Einträge können fehlen (" + message(ex) + ")");
             found.add(archive);
         }
+        // docx, xlsx, odt ...: ein Dokument, kein Archiv. [Content_Types].xml allein genuegt bei .zip nicht,
+        // auch gewoehnliche Archive aus .NET (System.IO.Packaging) enthalten es.
+        if (openDocument || contentTypes && (officePart || !ext(archive.file).equals("zip"))) {
+            classifyOther(archive, Kind.OTHER);
+            if (ext(archive.file).equals("zip")) archive.type = "Keine E-Rechnung (Office-Dokument im ZIP-Format)";
+            archive.einvoice = "nein";
+            archive.container = "";
+            found.removeIf(r -> r == archive || r.syntax.isEmpty());
+            found.add(0, archive);
+        }
         out.addAll(found);
     }
 
@@ -510,11 +564,13 @@ public class ERechnungTyp {
         }
     }
 
-    /** Eintrag, an dem ein ZIP als Office-Dokument zu erkennen ist (OOXML bzw. OpenDocument/EPUB). */
-    static boolean isOfficeMarker(String name, byte[] data) {
-        if (name.equals("[Content_Types].xml")) return true;
-        return name.equals("mimetype") && data != null
-                && new String(data, 0, Math.min(data.length, 100), StandardCharsets.ISO_8859_1).matches("(?s)application/(vnd\\.|epub).*");
+    /** Ordner, an denen ein OOXML-Dokument (Word, Excel, PowerPoint, Visio) zu erkennen ist. */
+    static final Pattern OFFICE_PART = Pattern.compile("(?:word|xl|ppt|visio)\\\\", Pattern.CASE_INSENSITIVE);
+
+    /** Eintrag "mimetype" eines OpenDocument- oder EPUB-Dokuments (nicht: signierte ASiC-Container). */
+    static boolean isOpenDocument(byte[] data) {
+        return data != null && new String(data, 0, Math.min(data.length, 100), StandardCharsets.ISO_8859_1)
+                .matches("(?s)application/(vnd\\.oasis\\.opendocument|vnd\\.sun\\.xml|epub).*");
     }
 
     static byte[] readLimited(InputStream in, long max) throws IOException {
@@ -636,7 +692,7 @@ public class ERechnungTyp {
 
     /* --------------------------- Typbestimmung --------------------------- */
 
-    static final Pattern XR_VERSION = Pattern.compile("xrechnung_(\\d+(?:\\.\\d+)*)");
+    static final Pattern XR_VERSION = Pattern.compile("xrechnung_(\\d{1,4}(?:\\.\\d+)*)");
     static final Pattern FX_PROFILE = Pattern.compile("urn:(factur-x\\.eu:1p0|zugferd\\.de:2p0):(minimum|basicwl|basic|en16931|extended|xrechnung)\\b");
     static final Pattern ZF1_PROFILE = Pattern.compile("urn:ferd:crossindustrydocument:invoice:1p0:(basic|comfort|extended)\\b");
 
@@ -673,7 +729,9 @@ public class ERechnungTyp {
             boolean cvd = s.contains("xrechnung:cvd");
             String name = "XRechnung" + (ver == null ? "" : " " + ver) + (ext ? " Extension" : "") + (cvd ? " CVD" : "") + " (" + synShort + ")";
             String note = null;
-            if (ver != null && !ver.startsWith("3.")) note = "veraltete XRechnung-Version " + ver + " (aktuell ist 3.0)";
+            int major = ver == null ? 3 : Integer.parseInt(ver.split("\\.")[0]);
+            if (major < 3) note = "veraltete XRechnung-Version " + ver + " (aktuell ist 3.0)";
+            else if (major > 3) note = "neuere XRechnung-Version " + ver + ", diesem Werkzeug noch nicht bekannt";
             return new XmlType(name, "ja", note, "XR", "XRECHNUNG");
         }
 
@@ -781,17 +839,18 @@ public class ERechnungTyp {
             } catch (Exception ignored) {}
 
             // Eingebettete Dateien: erste Datei, die eine Rechnungs-XML ist
-            Map<String, PDComplexFileSpecification> files = embeddedFiles(doc);
+            List<String> unreadable = new ArrayList<>(); // Teile des Anhangsverzeichnisses, die defekt sind
+            List<Attachment> files = embeddedFiles(doc, unreadable);
             String invName = null;
             XmlInfo inv = null;
             List<String> xmlNames = new ArrayList<>(), broken = new ArrayList<>();
-            List<Map.Entry<String, PDComplexFileSpecification>> ordered = new ArrayList<>(files.entrySet());
-            ordered.sort(Comparator.comparingInt(e -> attachmentRank(e.getKey())));
-            for (var e : ordered) {
-                String n = e.getKey(), ext = ext(n);
+            List<Attachment> ordered = new ArrayList<>(files);
+            ordered.sort(Comparator.comparingInt(a -> attachmentRank(a.name())));
+            for (Attachment a : ordered) {
+                String n = a.name(), ext = ext(n);
                 byte[] data;
                 try {
-                    PDEmbeddedFile ef = embeddedFile(e.getValue());
+                    PDEmbeddedFile ef = embeddedFile(a.spec());
                     data = ef == null ? new byte[0] : ef.toByteArray();
                 } catch (Exception ex) {
                     if (ext.equals("xml")) broken.add(n + " (" + message(ex) + ")");
@@ -832,9 +891,14 @@ public class ERechnungTyp {
                     r.note = "eingebettet: " + String.join(", ", xmlNames);
                 } else if (!files.isEmpty()) {
                     r.type = "Keine E-Rechnung: PDF mit Anhängen, ohne Rechnungs-XML";
-                    r.note = "eingebettet: " + String.join(", ", files.keySet());
+                    r.note = "eingebettet: " + String.join(", ", files.stream().map(Attachment::name).toList());
                 } else {
                     r.type = "Keine E-Rechnung: reines PDF (Bild-/Papierrechnung)";
+                }
+                if (!unreadable.isEmpty()) {
+                    if (r.einvoice.equals("nein")) r.type = "PDF, dessen Anhänge nicht vollständig lesbar sind";
+                    r.einvoice = "prüfen";
+                    addNote(r, "Anhänge nicht lesbar: " + String.join(", ", unreadable));
                 }
                 r.container = "PDF (" + pdfaNote + ")";
                 return;
@@ -842,6 +906,7 @@ public class ERechnungTyp {
 
             fillFromXml(r, inv);
             if (!broken.isEmpty()) addNote(r, "weitere XML nicht lesbar: " + String.join(", ", broken));
+            if (!unreadable.isEmpty()) addNote(r, "weitere Anhänge nicht lesbar: " + String.join(", ", unreadable));
             XmlType t = xmlType(inv);
             String lname = invName.toLowerCase(Locale.ROOT);
             r.container = "PDF mit eingebetteter XML '" + invName + "' (" + pdfaNote + ")";
@@ -941,68 +1006,113 @@ public class ERechnungTyp {
         return ef;
     }
 
-    /** Eingebettete Dateien aus dem EmbeddedFiles-Namensbaum und aus /AF des Katalogs. */
-    static Map<String, PDComplexFileSpecification> embeddedFiles(PDDocument doc) {
-        Map<String, PDComplexFileSpecification> out = new LinkedHashMap<>();
+    /** Eingebettete Datei; stream dient dazu, doppelt verzeichnete Anhaenge zu erkennen. */
+    record Attachment(String name, PDComplexFileSpecification spec, COSBase stream) {}
+
+    /**
+     * Eingebettete Dateien aus dem EmbeddedFiles-Namensbaum, aus /AF des Katalogs und aus den
+     * Dateianlage-Anmerkungen der Seiten. Namen koennen mehrfach vorkommen. Defekte Teile werden in
+     * unreadable vermerkt, die uebrigen Anhaenge trotzdem geliefert.
+     */
+    static List<Attachment> embeddedFiles(PDDocument doc, List<String> unreadable) {
+        List<Attachment> out = new ArrayList<>();
+        COSDictionary cat = doc.getDocumentCatalog().getCOSObject();
         try {
-            PDEmbeddedFilesNameTreeNode tree = new PDDocumentNameDictionary(doc.getDocumentCatalog()).getEmbeddedFiles();
-            if (tree != null) collectNames(tree, out, 0);
-        } catch (Exception ignored) {}
+            if (cat.getDictionaryObject(COSName.NAMES) instanceof COSDictionary names) {
+                COSBase tree = names.getDictionaryObject(COSName.getPDFName("EmbeddedFiles"));
+                if (tree instanceof COSDictionary t) collectNames(t, out, unreadable, Collections.newSetFromMap(new IdentityHashMap<>()));
+                else if (tree != null) unreadable.add("Anhangsverzeichnis");
+            }
+        } catch (Exception e) { unreadable.add("Anhangsverzeichnis (" + message(e) + ")"); }
         try {
-            COSBase af = doc.getDocumentCatalog().getCOSObject().getDictionaryObject(COSName.getPDFName("AF"));
-            if (af instanceof org.apache.pdfbox.cos.COSArray arr) {
-                for (int i = 0; i < arr.size(); i++) {
-                    if (arr.getObject(i) instanceof org.apache.pdfbox.cos.COSDictionary d) {
-                        var fs = new PDComplexFileSpecification(d);
-                        String n = fs.getFileUnicode() != null ? fs.getFileUnicode() : fs.getFilename();
-                        if (n == null) n = "(ohne Namen " + (i + 1) + ")";
-                        boolean known = out.values().stream().anyMatch(v -> v.getCOSObject() == d);
-                        if (!known) out.putIfAbsent(n, fs);
-                    }
+            if (cat.getDictionaryObject(COSName.getPDFName("AF")) instanceof COSArray arr) {
+                for (int i = 0; i < arr.size(); i++)
+                    if (arr.getObject(i) instanceof COSDictionary d) addAttachment(d, "(ohne Namen " + (i + 1) + ")", out);
+            }
+        } catch (Exception e) { unreadable.add("zugeordnete Dateien (" + message(e) + ")"); }
+        try {
+            for (var page : doc.getPages()) {
+                if (!(page.getCOSObject().getDictionaryObject(COSName.ANNOTS) instanceof COSArray annots)) continue;
+                for (int i = 0; i < annots.size(); i++) {
+                    if (annots.getObject(i) instanceof COSDictionary an
+                            && "FileAttachment".equals(an.getNameAsString(COSName.SUBTYPE))
+                            && an.getDictionaryObject(COSName.getPDFName("FS")) instanceof COSDictionary d)
+                        addAttachment(d, "(Anlage ohne Namen)", out);
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) { unreadable.add("Seitenanmerkungen (" + message(e) + ")"); }
         return out;
     }
 
-    static void collectNames(PDNameTreeNode<PDComplexFileSpecification> node, Map<String, PDComplexFileSpecification> out, int depth) throws IOException {
-        if (depth > 20) return;
-        Map<String, PDComplexFileSpecification> m = node.getNames();
-        if (m != null) m.forEach((k, v) -> {
-            if (v == null) return;
-            String n = v.getFileUnicode() != null ? v.getFileUnicode() : v.getFilename() != null ? v.getFilename() : k;
-            out.putIfAbsent(n, v);
-        });
-        var kids = node.getKids();
-        if (kids != null) for (var k : kids) collectNames(k, out, depth + 1);
+    /** Anhang aufnehmen, sofern er nicht schon ueber einen anderen Weg verzeichnet ist. */
+    static void addAttachment(COSDictionary d, String fallbackName, List<Attachment> out) {
+        var fs = new PDComplexFileSpecification(d);
+        PDEmbeddedFile ef = embeddedFile(fs);
+        COSBase stream = ef == null ? null : ef.getCOSObject();
+        for (Attachment a : out)
+            if (a.spec().getCOSObject() == d || stream != null && a.stream() == stream) return;
+        String n = fs.getFileUnicode() != null ? fs.getFileUnicode() : fs.getFilename() != null ? fs.getFilename() : fallbackName;
+        out.add(new Attachment(n, fs, stream));
+    }
+
+    /** Namensbaum direkt lesen: PDFBox verwirft bei einem defekten Eintrag alle Eintraege des Knotens. */
+    static void collectNames(COSDictionary node, List<Attachment> out, List<String> unreadable, Set<COSBase> seen) {
+        if (!seen.add(node)) return;
+        if (node.getDictionaryObject(COSName.NAMES) instanceof COSArray names) {
+            for (int i = 0; i + 1 < names.size(); i += 2) {
+                String key = names.getObject(i) instanceof COSString s ? s.getString() : "Eintrag " + (i / 2 + 1);
+                try {
+                    if (names.getObject(i + 1) instanceof COSDictionary d) addAttachment(d, key, out);
+                    else unreadable.add(key);
+                } catch (Exception e) { unreadable.add(key + " (" + message(e) + ")"); }
+            }
+        }
+        if (node.getDictionaryObject(COSName.KIDS) instanceof COSArray kids) {
+            for (int i = 0; i < kids.size(); i++) {
+                if (kids.getObject(i) instanceof COSDictionary k) collectNames(k, out, unreadable, seen);
+                else unreadable.add("Teil des Anhangsverzeichnisses");
+            }
+        }
     }
 
     /* ------------------------------ EDIFACT ------------------------------ */
 
+    static final Pattern UNH = Pattern.compile("UNH\\+[^+']*\\+([A-Z]{6}):([A-Z0-9]+):([A-Z0-9]+)(?::([A-Z0-9]+))?(?::([^:+'\\s]+))?");
+    static final Pattern BGM = Pattern.compile("BGM\\+([0-9]{1,3})(?:[^+']*)\\+([^+':]*)");
+
+    /** Eine Uebertragung kann mehrere Nachrichten enthalten; massgeblich ist die erste INVOIC. */
     static void classifyEdifact(Row r, byte[] data) {
-        String s = new String(data, 0, Math.min(data.length, 1 << 20), StandardCharsets.ISO_8859_1);
+        String s = new String(data, StandardCharsets.ISO_8859_1);
         r.container = "EDIFACT";
         r.syntax = "UN/EDIFACT";
-        Matcher m = Pattern.compile("UNH\\+[^+']*\\+([A-Z]{6}):([A-Z0-9]+):([A-Z0-9]+)(?::([A-Z0-9]+))?(?::([A-Z0-9]+))?").matcher(s);
-        if (!m.find()) {
+        List<java.util.regex.MatchResult> messages = UNH.matcher(s).results().toList();
+        if (messages.isEmpty()) {
             r.type = "EDIFACT-Datei ohne Nachrichtenkopf (UNH)";
             r.einvoice = "prüfen";
             return;
         }
-        String msg = m.group(1), ver = m.group(2) + m.group(3);
-        String assoc = m.group(5);
-        if (!msg.equals("INVOIC")) {
-            r.type = "EDIFACT " + msg + " (keine Rechnung)";
+        int first = -1, invoices = 0;
+        Set<String> others = new java.util.TreeSet<>();
+        for (int i = 0; i < messages.size(); i++) {
+            String msg = messages.get(i).group(1);
+            if (!msg.equals("INVOIC")) { others.add(msg); continue; }
+            if (first < 0) first = i;
+            invoices++;
+        }
+        if (first < 0) {
+            r.type = "EDIFACT " + String.join(", ", others) + " (keine Rechnung)";
             r.einvoice = "nein";
             return;
         }
-        r.type = "EDIFACT INVOIC " + ver + (assoc == null ? "" : " (" + assoc + ")");
+        var m = messages.get(first);
+        String assoc = m.group(5);
+        r.type = "EDIFACT INVOIC " + m.group(2) + m.group(3) + (assoc == null ? "" : " (" + assoc + ")");
         r.einvoice = "prüfen";
         r.note = "EDI-Verfahren: gilt als E-Rechnung, wenn die Daten der EN 16931 entsprechen (Absprache mit dem Lieferanten)";
-        Matcher b = Pattern.compile("BGM\\+([0-9]{1,3})(?:[^+']*)\\+([^+':]*)").matcher(s);
+        Matcher b = BGM.matcher(s).region(m.end(), first + 1 < messages.size() ? messages.get(first + 1).start() : s.length());
         if (b.find()) { r.docType = docTypeLabel(b.group(1)); r.number = b.group(2); }
-        long n = Pattern.compile("UNH\\+").matcher(s).results().count();
-        if (n > 1) addNote(r, n + " Rechnungen in einer Datei");
+        if (invoices > 1) addNote(r, invoices + " Rechnungen in einer Datei");
+        if (!others.isEmpty()) addNote(r, "enthält auch andere Nachrichten: " + String.join(", ", others));
     }
 
     /* ------------------------------ Ausgabe ------------------------------ */
